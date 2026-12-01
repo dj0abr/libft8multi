@@ -1,0 +1,20 @@
+{
+  "callsign": "K1ABC",
+  "locator": "FN42",
+  "mode": "FT8",
+  "rx_min_hz": 200,
+  "rx_max_hz": 4000,
+  "decode_depth": 2,
+  "tx_hz": 1500,
+  "max_parallel_qsos": 1,
+  "reply_on_rx_frequency": false,
+  "use_ap": true,
+  "ptt_lead_ms": 120,
+  "ft8_late_ms": 180,
+  "ft4_late_ms": 100,
+  "qso_timeout_seconds": 300,
+  "adif_log_path": "libft8multi.adi",
+  "dial_frequency_hz": 0,
+  "qrz_api_key": ""
+}
+
