@@ -3,7 +3,7 @@
 libft8multi is a C++20 library for FT4 and FT8 on Linux. It takes UTC-aligned
 mono audio at 12,000 samples per second, decodes and encodes WSJT-X-compatible
 messages, and handles standard QSOs in both roles. It is an independent fork
-of [libft8](https://github.com/dj0abr/libft8) with optional parallel FT8 QSOs. The Qt test application
+of [libft8](https://github.com/dj0abr/libft8) with optional parallel FT4 and FT8 QSOs. The Qt test application
 connects to a sound card and supports optional serial PTT.
 
 ## Build and run
@@ -90,22 +90,23 @@ a starting point when measuring your audio setup.
 The standard QSO state machine sends an initial transmission and up to three
 retries. It counts only transmissions confirmed by the radio adapter and
 ends the QSO if the receive slot after the final attempt yields no reply.
-Automatic operation can then start a new QSO. Parallel FT8 uses standard
+Automatic operation can then start a new QSO. Parallel FT4 and FT8 use standard
 messages for each station.
 
-## Parallel FT8
+## Parallel FT4 and FT8
 
-Set `"mode": "FT8"`, `"tx_hz": 1500` and `"max_parallel_qsos": 3` in
+Set `"mode": "FT4"` or `"FT8"`, `"tx_hz": 1500` and `"max_parallel_qsos": 3` in
 `config.json`, with `"reply_on_rx_frequency": false`. Use the automatic
 **Call CQ** mode to answer up to three callers from the same receive slot.
-Their assigned audio offsets are 1500, 1550 and 1600 Hz. The first accepted
+The audio offsets are 1500, 1750 and 2000 Hz in FT4, or 1500, 1550 and
+1600 Hz in FT8. The first accepted
 caller gets the lowest free offset. Each station keeps its offset until
 the QSO ends, even when another QSO finishes earlier.
 
 The default limit is one. The highest configured offset must be at most
 4900 Hz and the radio adapter must check that every stream fits the actual
 TX passband. The library combines transmissions for the same slot into
-one 12 kHz mono audio buffer. It leaves more time for the final RX pass
+one 12 kHz mono audio buffer. FT8 leaves more time for the final RX pass
 before sending the batch. Each QSO has its own reports, retries and log
 entry. The audio sum uses a single scale factor to keep peaks within the
 single-stream PCM limit. Weak signals have less power per stream and only

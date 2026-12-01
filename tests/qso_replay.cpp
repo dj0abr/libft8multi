@@ -865,7 +865,7 @@ void receive_parallel(Replay& run, int number, std::initializer_list<PeerMessage
 {
     const auto origin = run.slot(number);
     const auto start = ft8multi::sample_index(ft8multi::Time(run.nominal));
-    constexpr auto cutoff = 14400ms;
+    const auto cutoff = run.mode == ft8multi::Mode::FT4 ? 6048ms : 14400ms;
     const auto count = ft8multi::sample_index(ft8multi::Time(cutoff));
     std::vector<ft8multi::Sample> pcm(count);
     std::set<std::string> pending;
@@ -891,7 +891,10 @@ void receive_parallel(Replay& run, int number, std::initializer_list<PeerMessage
 ft8multi::Playback take_parallel(Replay& run, int slot, std::size_t count)
 {
     std::optional<ft8multi::Playback> action;
-    for (auto elapsed = 1105ms; !action && elapsed <= 1375ms; elapsed += 5ms) {
+    const bool ft4 = run.mode == ft8multi::Mode::FT4;
+    const auto first = ft4 ? run.nominal - run.lead + 5ms : 1105ms;
+    const auto last = ft4 ? run.nominal + run.late - run.lead : 1375ms;
+    for (auto elapsed = first; !action && elapsed <= last; elapsed += 5ms) {
         run.clock.advance(run.slot(slot) + elapsed);
         std::this_thread::sleep_for(6ms);
         for (const auto& queued : run.engine->take_radio_actions()) {
@@ -902,7 +905,8 @@ ft8multi::Playback take_parallel(Replay& run, int slot, std::size_t count)
     }
     check(action && action->slot == run.slot(slot), "No parallel transmit action for slot " + std::to_string(slot));
     const auto& tx = *action;
-    check(tx.streams.size() == count, "Wrong number of streams in slot " + std::to_string(slot));
+    check(tx.streams.size() == count, "Expected " + std::to_string(count) + " streams in slot " +
+          std::to_string(slot) + ", got " + std::to_string(tx.streams.size()));
     check(run.engine->take_radio_actions().empty(), "Parallel streams require exactly one radio action");
     check(std::all_of(tx.frame->samples.begin(), tx.frame->samples.end(),
               [](ft8multi::Sample sample) { return std::abs(static_cast<int>(sample)) <= 22000; }),
@@ -910,11 +914,16 @@ ft8multi::Playback take_parallel(Replay& run, int slot, std::size_t count)
     std::vector<ft8multi::Sample> pcm(ft8multi::sample_index(ft8multi::Time(run.period)));
     const auto start = ft8multi::sample_index(ft8multi::Time(tx.audio_start - tx.slot));
     std::copy(tx.frame->samples.begin(), tx.frame->samples.end(), pcm.begin() + start);
-    const auto decoded = ft8multi::decode(run.mode, pcm, {1000, 2000, 3}, tx.slot);
+    const auto options = ft4 ? ft8multi::DecodeOptions{} : ft8multi::DecodeOptions{1000, 2000, 3};
+    const auto decoded = ft8multi::decode(run.mode, pcm, options, tx.slot);
+    std::string observed;
+    for (const auto& row : decoded)
+        observed += " [" + row.message.text + " at " + std::to_string(row.frequency_hz) + "]";
     for (const auto& stream : tx.streams) {
         check(std::any_of(decoded.begin(), decoded.end(), [&](const auto& row) {
             return row.message.text == stream.message.text && std::abs(row.frequency_hz - stream.frequency_hz) < 3;
-        }), "Could not decode mixed stream " + stream.message.text + " at " + std::to_string(stream.frequency_hz));
+        }), "Could not decode mixed stream " + stream.message.text + " at " + std::to_string(stream.frequency_hz) +
+            "; decoded:" + observed);
     }
     return tx;
 }
@@ -949,9 +958,11 @@ void parallel_config()
     };
     check(load(R"("tx_hz":1500)").max_parallel_qsos == 1, "Single-QSO configuration must remain the default");
     check(load(R"("tx_hz":1500,"max_parallel_qsos":3)").max_parallel_qsos == 3, "Parallel QSO limit was not loaded");
+    check(load(R"("mode":"FT4","tx_hz":4650,"max_parallel_qsos":2)").max_parallel_qsos == 2,
+          "Parallel FT4 configuration was not loaded");
     for (const auto* invalid : {R"("max_parallel_qsos":0)", R"("max_parallel_qsos":2.5)",
                                 R"("tx_hz":4850,"max_parallel_qsos":3)",
-                                R"("mode":"FT4","max_parallel_qsos":2)",
+                                R"("mode":"FT4","tx_hz":4850,"max_parallel_qsos":2)",
                                 R"("max_parallel_qsos":2,"reply_on_rx_frequency":true)"}) {
         try {
             load(invalid);
@@ -962,10 +973,10 @@ void parallel_config()
     }
 }
 
-void parallel_cq()
+void parallel_cq(ft8multi::Mode mode)
 {
     using ft8multi::Kind;
-    Replay run(ft8multi::Mode::FT8, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 3);
+    Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 3);
     run.arm();
     run.set_auto(ft8multi::AutoMode::CallCQ);
     const auto cq = run.await_tx(0, Kind::CQ);
@@ -978,7 +989,8 @@ void parallel_cq()
     const auto reports = take_parallel(run, 2, 3);
     for (std::size_t index = 0; index < reports.streams.size(); ++index) {
         const auto& stream = reports.streams[index];
-        check(stream.frequency_hz == 1500 + 50 * index, "Wrong 50 Hz offset grid");
+        const int spacing = mode == ft8multi::Mode::FT4 ? 250 : 50;
+        check(stream.frequency_hz == 1500 + spacing * index, "Wrong QSO offset grid");
         check(stream.message.kind == (stream.message.destination == "N0ABC" ? Kind::RogerReport : Kind::Report),
               "Wrong initial report for " + stream.message.destination);
     }
@@ -1021,10 +1033,10 @@ void parallel_cq()
     }
 }
 
-void parallel_capacity_and_abort()
+void parallel_capacity_and_abort(ft8multi::Mode mode)
 {
     using ft8multi::Kind;
-    Replay run(ft8multi::Mode::FT8, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 2);
+    Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 2);
     run.arm();
     run.set_auto(ft8multi::AutoMode::CallCQ);
     run.tx(0, Kind::CQ);
@@ -1050,9 +1062,11 @@ int main(int argc, char** argv)
 try {
     if (argc == 2 && std::string_view(argv[1]) == "--parallel") {
         parallel_config();
-        parallel_cq();
-        parallel_capacity_and_abort();
-        std::cout << "Parallel FT8 exchange, offset grid, audio, ADIF, capacity and abort passed\n";
+        for (auto mode : {ft8multi::Mode::FT4, ft8multi::Mode::FT8}) {
+            parallel_cq(mode);
+            parallel_capacity_and_abort(mode);
+        }
+        std::cout << "Parallel FT4/FT8 exchange, offset grid, audio, ADIF, capacity and abort passed\n";
         return 0;
     }
     for (auto mode : {ft8multi::Mode::FT4, ft8multi::Mode::FT8}) {

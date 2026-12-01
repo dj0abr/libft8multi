@@ -40,7 +40,7 @@ bool standard_callsign(std::string_view value);
 std::string wire_message(std::string text);
 bool locator_valid(std::string_view value);
 void validate_decode(DecodeOptions options);
-void validate_tx_offsets(int base_hz, int max_parallel_qsos);
+void validate_tx_offsets(Mode mode, int base_hz, int max_parallel_qsos);
 void validate_mode(Mode mode);
 } // namespace ft8multi::detail
 

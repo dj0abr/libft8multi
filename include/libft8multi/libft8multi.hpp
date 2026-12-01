@@ -21,6 +21,7 @@ using Time = std::chrono::system_clock::time_point;
 using Sample = std::int16_t;
 
 enum class Mode { FT4 = 4, FT8 = 8 };
+inline constexpr int parallel_qso_spacing(Mode mode) { return mode == Mode::FT4 ? 250 : qso_spacing_hz; }
 enum class Kind { Text, CQ, Locator, Report, RogerReport, RRR, RR73, SignOff, Calls };
 enum class AutoMode { Off, CallCQ, AnswerCQ };
 enum class State { Receiving, CallingCQ, WaitingForReport, WaitingForRogerReport,
@@ -87,7 +88,7 @@ struct Config {
     std::int64_t rx_dial_frequency_hz = 0;
     std::string prop_mode;
     std::string sat_name;
-    int max_parallel_qsos = 1; // Values above one require FT8 and fixed TX offsets.
+    int max_parallel_qsos = 1; // Values above one require fixed TX offsets.
 
     static Config load(const std::filesystem::path& path);
     void validate() const;

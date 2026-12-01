@@ -20,6 +20,7 @@ using detail::Steady;
 constexpr auto tick_period = 5ms;
 constexpr auto final_decode_grace = 1100ms;
 constexpr auto ft8_reply_delay = 1s;
+constexpr auto ft4_retry_margin = 15ms;
 
 unsigned parity(Mode mode, Time slot)
 {
@@ -397,7 +398,7 @@ struct Transceiver::Impl {
                 delay = extra;
             }
         }
-        if (parallel() && !qso.peer.empty()) {
+        if (mode == Mode::FT8 && parallel() && !qso.peer.empty()) {
             // Reserve time for the final RX pass before freezing the shared audio buffer.
             const auto collect = final_decode_grace + reply_lead() - nominal_start(mode);
             delay = std::max(delay, std::min(collect, ft8_reply_delay - 2 * tick_period));
@@ -479,7 +480,7 @@ struct Transceiver::Impl {
     int available_offset() const
     {
         for (int index = 0; index < config.max_parallel_qsos; ++index) {
-            const int frequency = tx_hz + index * qso_spacing_hz;
+            const int frequency = tx_hz + index * parallel_qso_spacing(mode);
             if (std::none_of(qsos.begin(), qsos.end(), [frequency](const Qso& qso) { return qso.tx_hz == frequency; }))
                 return frequency;
         }
@@ -541,8 +542,7 @@ struct Transceiver::Impl {
             return;
         case Type::SetMode:
             detail::validate_mode(cmd.mode);
-            if (parallel() && cmd.mode != Mode::FT8)
-                throw std::invalid_argument("Parallel QSOs require FT8");
+            detail::validate_tx_offsets(cmd.mode, tx_hz, config.max_parallel_qsos);
             if (cmd.mode != mode) {
                 automatic = AutoMode::Off;
                 finish(Outcome::Aborted, "Mode changed");
@@ -552,7 +552,7 @@ struct Transceiver::Impl {
             }
             break;
         case Type::SetTxFrequency:
-            detail::validate_tx_offsets(cmd.tx_hz, config.max_parallel_qsos);
+            detail::validate_tx_offsets(mode, cmd.tx_hz, config.max_parallel_qsos);
             if (!qsos.empty() || scheduled) throw std::runtime_error("TX offset is locked during a QSO or transmission");
             tx_hz = cmd.tx_hz;
             break;
@@ -839,7 +839,7 @@ struct Transceiver::Impl {
         // Hold the previous RX slot open until the final decoder pass or timeout.
         const auto retry_at = mode == Mode::FT8
             ? reply_slot + final_decode_grace + tick_period
-            : reply_slot + nominal_start(mode) + late() - milliseconds(config.ptt_lead_ms) - 15ms;
+            : reply_slot + nominal_start(mode) + late() - milliseconds(config.ptt_lead_ms) - ft4_retry_margin;
         if (last_final < receive_slot && now < retry_at) return;
         if (qso.state == State::Closing) {
             // RR73 already acknowledged both reports. A final 73 is optional.
@@ -850,7 +850,7 @@ struct Transceiver::Impl {
         } else if (qso.attempts >= 4) {
             finish_contact(item, Outcome::Timeout, "No answer after three repetitions");
             note(Event::Type::StateChanged);
-        } else if (parallel() && !qso.peer.empty()) {
+        } else if (mode == Mode::FT8 && parallel() && !qso.peer.empty()) {
             plan(qso, reply_slot, QsoTransmission::Reply);
         } else {
             plan(qso, std::max(reply_slot, next_slot(now, qso.parity)));
@@ -927,7 +927,14 @@ struct Transceiver::Impl {
                 }
                 return;
             }
-            if (now + lead >= next->slot + nominal_start(mode) + next->delay) schedule_batch(*next);
+            // Let the FT4 decoder finish the RX slot, including contacts that may need a retry.
+            const bool waiting_for_ft4_decode = mode == Mode::FT4 && parallel() &&
+                last_final < next->slot - slot_duration(mode) && now + lead + ft4_retry_margin < latest_start(*next) &&
+                std::any_of(qsos.begin(), qsos.end(), [&](const Qso& qso) {
+                    return !qso.peer.empty() && qso.plan && qso.plan->slot == next->slot;
+                });
+            if (!waiting_for_ft4_decode && now + lead >= next->slot + nominal_start(mode) + next->delay)
+                schedule_batch(*next);
         }
         if (scheduled && now + lead >= scheduled->audio_start) {
             queue_action(RadioAction::Type::Transmit, *scheduled);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(libft8multi VERSION 0.3.2 LANGUAGES CXX Fortran)
+project(libft8multi VERSION 0.3.3 LANGUAGES CXX Fortran)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

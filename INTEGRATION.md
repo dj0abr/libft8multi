@@ -79,12 +79,12 @@ determine the result.
 | `Decode` | `message`, `snr_db`, and `dt_seconds` (time offset in seconds). `sync`, `quality`, `ap`, and `pass` provide decoder diagnostics. |
 | `Message` | `text` is the message text. `source` and `destination` contain callsigns, with `CQ` as a possible destination. `kind` identifies the message type. Depending on the type, `value` can hold a grid locator or signal report. An unknown hash appears as `<...>` in the text and leaves the corresponding callsign field empty. |
 
-## Parallel FT8
+## Parallel FT4 and FT8
 
 Set `Config::max_parallel_qsos` to the desired maximum when constructing
-the transceiver. With a value above one, choose FT8 and keep
-`reply_on_rx_frequency` false. The offsets are `tx_hz + 50 * index` in
-the order the contacts are accepted. Ensure the upper offset and its
+the transceiver. With a value above one, keep `reply_on_rx_frequency`
+false. Offsets start at `tx_hz` and are spaced by 250 Hz in FT4 or 50 Hz
+in FT8, in the order the contacts are accepted. Ensure the upper offset and its
 entire signal fit the radio's transmit passband. An active station
 keeps its offset. A manual `StartQso` can join existing contacts when
 an offset is free and the TX parity matches.

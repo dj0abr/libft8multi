@@ -155,10 +155,10 @@ void detail::validate_decode(DecodeOptions options)
         throw std::invalid_argument("RX requires 200–4900 Hz, at least 200 Hz wide, depth 1–3");
 }
 
-void detail::validate_tx_offsets(int base_hz, int max_parallel_qsos)
+void detail::validate_tx_offsets(Mode mode, int base_hz, int max_parallel_qsos)
 {
     if (base_hz < 200 || base_hz > 4900 ||
-        max_parallel_qsos < 1 || max_parallel_qsos > 1 + (4900 - base_hz) / qso_spacing_hz)
+        max_parallel_qsos < 1 || max_parallel_qsos > 1 + (4900 - base_hz) / parallel_qso_spacing(mode))
         throw std::invalid_argument("TX offsets must fit within 200–4900 Hz and allow at least one QSO");
 }
 
@@ -169,9 +169,9 @@ void Config::validate() const
     if ((!callsign.empty() || !locator.empty()) &&
         (!detail::callsign_valid(callsign) || !detail::locator_valid(locator)))
         throw std::invalid_argument("Invalid callsign or Maidenhead locator");
-    detail::validate_tx_offsets(tx_hz, max_parallel_qsos);
-    if (max_parallel_qsos > 1 && (mode != Mode::FT8 || reply_on_rx_frequency))
-        throw std::invalid_argument("Parallel QSOs require FT8 and fixed TX offsets");
+    detail::validate_tx_offsets(mode, tx_hz, max_parallel_qsos);
+    if (max_parallel_qsos > 1 && reply_on_rx_frequency)
+        throw std::invalid_argument("Parallel QSOs require fixed TX offsets");
     if (ptt_lead_ms < 0 || ptt_lead_ms > 1000 ||
         ft4_late_ms < 0 || ft4_late_ms > 200 || ft8_late_ms < 0 || ft8_late_ms > 400 ||
         qso_timeout_seconds < 30 || qso_timeout_seconds > 3600)
@@ -203,7 +203,7 @@ Config Config::load(const std::filesystem::path& path)
     value.decode.depth = json.value("decode_depth", value.decode.depth);
     value.tx_hz = json.value("tx_hz", value.tx_hz);
     if (const auto count = json.find("max_parallel_qsos"); count != json.end()) {
-        if (!count->is_number_integer() || *count < 1 || *count > 1 + (4900 - 200) / qso_spacing_hz)
+        if (!count->is_number_integer() || *count < 1 || *count > 1 + (4900 - 200) / parallel_qso_spacing(value.mode))
             throw std::invalid_argument("max_parallel_qsos must be a positive integer within the available TX range");
         value.max_parallel_qsos = count->get<int>();
     }
