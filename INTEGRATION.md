@@ -81,11 +81,14 @@ determine the result.
 
 ## Parallel FT4 and FT8
 
-Set `Config::max_parallel_qsos` to the desired maximum when constructing
+Set `Config::max_parallel_qsos` to an integer from one to three when constructing
 the transceiver. With a value above one, keep `reply_on_rx_frequency`
 false. Offsets start at `tx_hz` and are spaced by 250 Hz in FT4 or 50 Hz
-in FT8, in the order the contacts are accepted. Ensure the upper offset and its
-entire signal fit the radio's transmit passband. An active station
+in FT8, in the order the contacts are accepted. In parallel mode the first offset
+above `Config::parallel_max_tx_hz` wraps to 300 Hz and the spacing continues
+from there. Set this upper limit low enough to include the full signal in the
+radio's transmit passband. `parallel_tx_offsets` returns the planned assignment
+order. An active station
 keeps its offset. A manual `StartQso` can join existing contacts when
 an offset is free and the TX parity matches.
 

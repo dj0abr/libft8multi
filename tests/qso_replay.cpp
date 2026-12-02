@@ -56,7 +56,8 @@ struct Replay {
 
     explicit Replay(ft8multi::Mode requested, std::string own = "K1ABC",
                     std::filesystem::path log = {}, ft8multi::Time start = ft8multi::Time(12h),
-                    milliseconds ptt_lead = 120ms, bool satellite = false, int max_parallel_qsos = 1)
+                    milliseconds ptt_lead = 120ms, bool satellite = false, int max_parallel_qsos = 1,
+                    int tx_hz = 1500, int parallel_max_tx_hz = 4900)
         : clock{.origin = start}, mode(requested), period(ft8multi::slot_duration(mode)),
           nominal(mode == ft8multi::Mode::FT4 ? 300ms : 500ms),
           late(mode == ft8multi::Mode::FT4 ? 100ms : 180ms), lead(ptt_lead)
@@ -66,6 +67,8 @@ struct Replay {
         config.locator = "FN42";
         config.mode = mode;
         config.max_parallel_qsos = max_parallel_qsos;
+        config.tx_hz = tx_hz;
+        config.parallel_max_tx_hz = parallel_max_tx_hz;
         config.decode = {600, 2600, 2};
         config.ptt_lead_ms = static_cast<int>(lead.count());
         config.dial_frequency_hz = 14074000;
@@ -888,7 +891,8 @@ void receive_parallel(Replay& run, int number, std::initializer_list<PeerMessage
     }, "all input messages from slot " + std::to_string(number));
 }
 
-ft8multi::Playback take_parallel(Replay& run, int slot, std::size_t count)
+ft8multi::Playback take_parallel(Replay& run, int slot, std::size_t count,
+                                 std::optional<ft8multi::DecodeOptions> decode_options = {})
 {
     std::optional<ft8multi::Playback> action;
     const bool ft4 = run.mode == ft8multi::Mode::FT4;
@@ -914,7 +918,7 @@ ft8multi::Playback take_parallel(Replay& run, int slot, std::size_t count)
     std::vector<ft8multi::Sample> pcm(ft8multi::sample_index(ft8multi::Time(run.period)));
     const auto start = ft8multi::sample_index(ft8multi::Time(tx.audio_start - tx.slot));
     std::copy(tx.frame->samples.begin(), tx.frame->samples.end(), pcm.begin() + start);
-    const auto options = ft4 ? ft8multi::DecodeOptions{} : ft8multi::DecodeOptions{1000, 2000, 3};
+    const auto options = decode_options.value_or(ft4 ? ft8multi::DecodeOptions{} : ft8multi::DecodeOptions{1000, 2000, 3});
     const auto decoded = ft8multi::decode(run.mode, pcm, options, tx.slot);
     std::string observed;
     for (const auto& row : decoded)
@@ -958,11 +962,15 @@ void parallel_config()
     };
     check(load(R"("tx_hz":1500)").max_parallel_qsos == 1, "Single-QSO configuration must remain the default");
     check(load(R"("tx_hz":1500,"max_parallel_qsos":3)").max_parallel_qsos == 3, "Parallel QSO limit was not loaded");
+    check(load(R"("mode":"FT4","tx_hz":1500,"max_parallel_qsos":3)").max_parallel_qsos == 3,
+          "FT4 must support three parallel QSOs");
     check(load(R"("mode":"FT4","tx_hz":4650,"max_parallel_qsos":2)").max_parallel_qsos == 2,
           "Parallel FT4 configuration was not loaded");
     for (const auto* invalid : {R"("max_parallel_qsos":0)", R"("max_parallel_qsos":2.5)",
-                                R"("tx_hz":4850,"max_parallel_qsos":3)",
-                                R"("mode":"FT4","tx_hz":4850,"max_parallel_qsos":2)",
+                                R"("mode":"FT4","tx_hz":1500,"max_parallel_qsos":4)",
+                                R"("mode":"FT8","tx_hz":1500,"max_parallel_qsos":4)",
+                                R"("parallel_max_tx_hz":299)",
+                                R"("mode":"FT4","tx_hz":650,"parallel_max_tx_hz":700,"max_parallel_qsos":3)",
                                 R"("max_parallel_qsos":2,"reply_on_rx_frequency":true)"}) {
         try {
             load(invalid);
@@ -970,6 +978,31 @@ void parallel_config()
             continue;
         }
         throw std::runtime_error(std::string("Invalid parallel configuration accepted: ") + invalid);
+    }
+    const auto wrapped = load(R"("mode":"FT4","tx_hz":2800,"parallel_max_tx_hz":2830,"max_parallel_qsos":3)");
+    check(wrapped.parallel_max_tx_hz == 2830, "Parallel TX ceiling was not loaded");
+    check(ft8multi::parallel_tx_offsets(wrapped.mode, wrapped.tx_hz, wrapped.max_parallel_qsos,
+                                      wrapped.parallel_max_tx_hz) == std::vector{2800, 300, 550},
+          "Parallel offsets must wrap to 300 Hz in assignment order");
+    check(ft8multi::parallel_tx_offsets(ft8multi::Mode::FT8, 2780, 3, 2830) == std::vector{2780, 2830, 300},
+          "The highest offset must be usable");
+    check(ft8multi::parallel_tx_offsets(ft8multi::Mode::FT4, 3000, 3, 2830) == std::vector{300, 550, 800},
+          "Parallel TX must wrap even when the first offset is too high");
+    check(ft8multi::parallel_tx_offsets(ft8multi::Mode::FT4, 3000, 1, 2830) == std::vector{3000},
+          "Single-QSO TX must use the configured offset");
+    for (auto mode : {ft8multi::Mode::FT4, ft8multi::Mode::FT8}) {
+        ft8multi::Config config;
+        config.mode = mode;
+        config.tx_hz = 1500;
+        config.max_parallel_qsos = 3;
+        config.validate();
+        config.max_parallel_qsos = 4;
+        try {
+            config.validate();
+        } catch (const std::invalid_argument&) {
+            continue;
+        }
+        throw std::runtime_error("Config::validate accepted four parallel QSOs");
     }
 }
 
@@ -1033,6 +1066,28 @@ void parallel_cq(ft8multi::Mode mode)
     }
 }
 
+void parallel_wrap(ft8multi::Mode mode)
+{
+    using ft8multi::Kind;
+    Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 3, 2800, 2830);
+    run.arm();
+    run.set_auto(ft8multi::AutoMode::CallCQ);
+    const auto cq = run.await_tx(0, Kind::CQ);
+    check(cq.frequency_hz == 2800, "Initial CQ must use the first offset");
+    run.complete_tx(cq);
+    receive_parallel(run, 1, {{"K1ABC W9XYZ EN50", 900}, {"K1ABC N0ABC -12", 1350}, {"K1ABC K9XYZ EN52", 1950}});
+    const auto active = run.await_event([](const auto& event) {
+        return event.type == EventType::StateChanged && event.active_qsos.size() == 3;
+    }, "three active QSOs across the TX passband");
+    const int next = 300 + ft8multi::parallel_qso_spacing(mode);
+    check(active.active_qsos[0].tx_hz == 2800 && active.active_qsos[1].tx_hz == 300 &&
+          active.active_qsos[2].tx_hz == next, "Wrapped slots must keep admission order");
+    const auto tx = take_parallel(run, 2, 3, ft8multi::DecodeOptions{200, 3200, 3});
+    check(tx.streams[0].frequency_hz == 300 && tx.streams[1].frequency_hz == next &&
+          tx.streams[2].frequency_hz == 2800, "Transmitted streams must use the wrapped offsets");
+    complete_parallel(run, tx);
+}
+
 void parallel_capacity_and_abort(ft8multi::Mode mode)
 {
     using ft8multi::Kind;
@@ -1064,6 +1119,7 @@ try {
         parallel_config();
         for (auto mode : {ft8multi::Mode::FT4, ft8multi::Mode::FT8}) {
             parallel_cq(mode);
+            parallel_wrap(mode);
             parallel_capacity_and_abort(mode);
         }
         std::cout << "Parallel FT4/FT8 exchange, offset grid, audio, ADIF, capacity and abort passed\n";

@@ -105,9 +105,10 @@ struct Transceiver::Impl {
           dial_frequency_hz(config.dial_frequency_hz), rx_dial_frequency_hz(config.rx_dial_frequency_hz)
     {
         config.validate();
+        tx_offsets = parallel_tx_offsets(mode, tx_hz, config.max_parallel_qsos, config.parallel_max_tx_hz);
         if (!config.callsign.empty()) {
             const auto cq = encode(mode, "CQ " + config.callsign + " " + config.locator.substr(0, 4),
-                                   static_cast<float>(tx_hz), config.callsign);
+                                   static_cast<float>(tx_offsets.front()), config.callsign);
             if (cq.message.kind != Kind::CQ || cq.message.source != config.callsign)
                 throw std::invalid_argument("Callsign could not be encoded in a CQ");
         }
@@ -127,6 +128,7 @@ struct Transceiver::Impl {
     const ClockReader clock;
     Mode mode;
     int tx_hz;
+    std::vector<int> tx_offsets;
     std::int64_t dial_frequency_hz;
     std::int64_t rx_dial_frequency_hz;
     bool armed = false;
@@ -374,7 +376,7 @@ struct Transceiver::Impl {
 
     void schedule_standalone(Time slot, std::shared_ptr<const Encoded> frame)
     {
-        std::vector<TxStream> streams{{static_cast<float>(tx_hz), frame->message}};
+        std::vector<TxStream> streams{{static_cast<float>(tx_offsets.front()), frame->message}};
         schedule({slot, 0ms}, std::move(frame), std::move(streams));
     }
 
@@ -411,7 +413,7 @@ struct Transceiver::Impl {
     {
         if (!armed) throw std::runtime_error("Enable TX first");
         if (!qsos.empty() || scheduled) throw std::runtime_error("A QSO or transmission is already active");
-        auto frame = std::make_shared<const Encoded>(detail::encode_free_text(mode, text, static_cast<float>(tx_hz)));
+        auto frame = std::make_shared<const Encoded>(detail::encode_free_text(mode, text, static_cast<float>(tx_offsets.front())));
         const auto period = slot_duration(mode);
         auto slot = slot_start(mode, now) + period;
         if (clock().first + milliseconds(config.ptt_lead_ms) > slot + nominal_start(mode) + late())
@@ -438,13 +440,13 @@ struct Transceiver::Impl {
         const auto slot = next_slot(now, wanted);
         const std::string payload = "CQ " + config.callsign + " " + config.locator.substr(0, 4);
         if (automatic == AutoMode::Off) {
-            auto frame = std::make_shared<const Encoded>(encode(mode, payload, static_cast<float>(tx_hz), config.callsign));
+            auto frame = std::make_shared<const Encoded>(encode(mode, payload, static_cast<float>(tx_offsets.front()), config.callsign));
             schedule_standalone(slot, std::move(frame));
             note(Event::Type::StateChanged);
             return;
         }
 
-        auto& qso = qsos.emplace_back(Qso{State::CallingCQ, parity(mode, slot), {}, {}, tx_hz,
+        auto& qso = qsos.emplace_back(Qso{State::CallingCQ, parity(mode, slot), {}, {}, tx_offsets.front(),
                                           now + seconds(config.qso_timeout_seconds), {}, 0, false, false, {}});
         qso.contact.dial_frequency_hz = dial_frequency_hz;
         qso.contact.rx_dial_frequency_hz = rx_dial_frequency_hz;
@@ -479,8 +481,7 @@ struct Transceiver::Impl {
 
     int available_offset() const
     {
-        for (int index = 0; index < config.max_parallel_qsos; ++index) {
-            const int frequency = tx_hz + index * parallel_qso_spacing(mode);
+        for (const int frequency : tx_offsets) {
             if (std::none_of(qsos.begin(), qsos.end(), [frequency](const Qso& qso) { return qso.tx_hz == frequency; }))
                 return frequency;
         }
@@ -540,22 +541,25 @@ struct Transceiver::Impl {
             automatic = AutoMode::Off;
             finish(Outcome::Aborted, "Canceled by operator");
             return;
-        case Type::SetMode:
-            detail::validate_mode(cmd.mode);
-            detail::validate_tx_offsets(cmd.mode, tx_hz, config.max_parallel_qsos);
+        case Type::SetMode: {
+            auto offsets = parallel_tx_offsets(cmd.mode, tx_hz, config.max_parallel_qsos, config.parallel_max_tx_hz);
             if (cmd.mode != mode) {
                 automatic = AutoMode::Off;
                 finish(Outcome::Aborted, "Mode changed");
                 mode = cmd.mode;
+                tx_offsets = std::move(offsets);
                 last_tx_slots.fill(Time::min());
                 flush_rx();
             }
             break;
-        case Type::SetTxFrequency:
-            detail::validate_tx_offsets(mode, cmd.tx_hz, config.max_parallel_qsos);
+        }
+        case Type::SetTxFrequency: {
+            auto offsets = parallel_tx_offsets(mode, cmd.tx_hz, config.max_parallel_qsos, config.parallel_max_tx_hz);
             if (!qsos.empty() || scheduled) throw std::runtime_error("TX offset is locked during a QSO or transmission");
             tx_hz = cmd.tx_hz;
+            tx_offsets = std::move(offsets);
             break;
+        }
         case Type::SetDialFrequency:
             if (cmd.dial_frequency_hz < 0 || cmd.rx_dial_frequency_hz.value_or(0) < 0)
                 throw std::invalid_argument("Dial frequencies must be non-negative");
@@ -726,7 +730,7 @@ struct Transceiver::Impl {
             } catch (...) {
                 qso.peer.clear();
                 qso.rx_hz.reset();
-                qso.tx_hz = tx_hz;
+                qso.tx_hz = tx_offsets.front();
                 throw;
             }
             return;
@@ -946,7 +950,7 @@ struct Transceiver::Impl {
     {
         detail::Context context;
         context.own = config.callsign;
-        context.tx_hz = tx_hz;
+        context.tx_hz = tx_offsets.front();
         if (qsos.size() == 1) {
             const auto& qso = qsos.front();
             context.progress = progress(qso.state);

@@ -99,13 +99,14 @@ Set `"mode": "FT4"` or `"FT8"`, `"tx_hz": 1500` and `"max_parallel_qsos": 3` in
 `config.json`, with `"reply_on_rx_frequency": false`. Use the automatic
 **Call CQ** mode to answer up to three callers from the same receive slot.
 The audio offsets are 1500, 1750 and 2000 Hz in FT4, or 1500, 1550 and
-1600 Hz in FT8. The first accepted
-caller gets the lowest free offset. Each station keeps its offset until
+1600 Hz in FT8. The first accepted caller gets the first free offset in the planned order. Each station keeps its offset until
 the QSO ends, even when another QSO finishes earlier.
 
-The default limit is one. The highest configured offset must be at most
-4900 Hz and the radio adapter must check that every stream fits the actual
-TX passband. The library combines transmissions for the same slot into
+The default limit is one. The library accepts a maximum of three QSOs in
+both modes. Set `parallel_max_tx_hz` to the highest usable tone start for the
+radio, allowing room for the signal width. Its default is 4900 Hz. In parallel
+mode, an offset above this limit wraps to 300 Hz and the grid continues upward
+from there. The radio adapter checks that every stream fits its TX passband. The library combines transmissions for the same slot into
 one 12 kHz mono audio buffer. FT8 leaves more time for the final RX pass
 before sending the batch. Each QSO has its own reports, retries and log
 entry. The audio sum uses a single scale factor to keep peaks within the

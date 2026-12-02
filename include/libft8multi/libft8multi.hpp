@@ -17,11 +17,14 @@ namespace ft8multi {
 namespace detail { struct ReplayClock; }
 inline constexpr int sample_rate = 12000;
 inline constexpr int qso_spacing_hz = 50;
+inline constexpr int parallel_tx_wrap_hz = 300;
 using Time = std::chrono::system_clock::time_point;
 using Sample = std::int16_t;
 
 enum class Mode { FT4 = 4, FT8 = 8 };
 inline constexpr int parallel_qso_spacing(Mode mode) { return mode == Mode::FT4 ? 250 : qso_spacing_hz; }
+// In assignment order, starting at base_hz and wrapping to 300 Hz for parallel TX.
+std::vector<int> parallel_tx_offsets(Mode mode, int base_hz, int count, int max_hz = 4900);
 enum class Kind { Text, CQ, Locator, Report, RogerReport, RRR, RR73, SignOff, Calls };
 enum class AutoMode { Off, CallCQ, AnswerCQ };
 enum class State { Receiving, CallingCQ, WaitingForReport, WaitingForRogerReport,
@@ -88,7 +91,8 @@ struct Config {
     std::int64_t rx_dial_frequency_hz = 0;
     std::string prop_mode;
     std::string sat_name;
-    int max_parallel_qsos = 1; // Values above one require fixed TX offsets.
+    int max_parallel_qsos = 1; // Range 1 to 3. Values above one require fixed TX offsets.
+    int parallel_max_tx_hz = 4900; // Highest tone start in parallel mode, after reserving the signal width.
 
     static Config load(const std::filesystem::path& path);
     void validate() const;

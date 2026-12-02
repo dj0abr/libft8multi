@@ -2,7 +2,9 @@
 #include "detail.hpp"
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -10,6 +12,10 @@
 
 namespace ft8multi {
 namespace {
+constexpr int parallel_qso_limit = 3;
+constexpr auto parallel_qso_count_error = "max_parallel_qsos must be an integer from 1 to 3";
+constexpr auto parallel_tx_limit_error = "parallel_max_tx_hz must be an integer from 300 to 4900";
+
 bool is_report(std::string_view value)
 {
     return value.size() == 3 && (value[0] == '+' || value[0] == '-') &&
@@ -155,11 +161,31 @@ void detail::validate_decode(DecodeOptions options)
         throw std::invalid_argument("RX requires 200–4900 Hz, at least 200 Hz wide, depth 1–3");
 }
 
-void detail::validate_tx_offsets(Mode mode, int base_hz, int max_parallel_qsos)
+std::vector<int> parallel_tx_offsets(Mode mode, int base_hz, int count, int max_hz)
 {
-    if (base_hz < 200 || base_hz > 4900 ||
-        max_parallel_qsos < 1 || max_parallel_qsos > 1 + (4900 - base_hz) / parallel_qso_spacing(mode))
-        throw std::invalid_argument("TX offsets must fit within 200–4900 Hz and allow at least one QSO");
+    detail::validate_mode(mode);
+    if (count < 1 || count > parallel_qso_limit)
+        throw std::invalid_argument(parallel_qso_count_error);
+    if (base_hz < 200 || base_hz > 4900)
+        throw std::invalid_argument("TX offset must be within 200–4900 Hz");
+    if (max_hz < parallel_tx_wrap_hz || max_hz > 4900)
+        throw std::invalid_argument(parallel_tx_limit_error);
+    if (count == 1) return {base_hz};
+
+    const int spacing = parallel_qso_spacing(mode);
+    std::vector<int> offsets;
+    offsets.reserve(count);
+    int next = base_hz;
+    for (int index = 0; index < count; ++index) {
+        if (next > max_hz) next = parallel_tx_wrap_hz;
+        if (std::ranges::any_of(offsets, [next, spacing](int offset) {
+                return std::abs(offset - next) < spacing;
+            }))
+            throw std::invalid_argument("Parallel TX offsets do not fit in the configured passband");
+        offsets.push_back(next);
+        next += spacing;
+    }
+    return offsets;
 }
 
 void Config::validate() const
@@ -169,7 +195,7 @@ void Config::validate() const
     if ((!callsign.empty() || !locator.empty()) &&
         (!detail::callsign_valid(callsign) || !detail::locator_valid(locator)))
         throw std::invalid_argument("Invalid callsign or Maidenhead locator");
-    detail::validate_tx_offsets(mode, tx_hz, max_parallel_qsos);
+    parallel_tx_offsets(mode, tx_hz, max_parallel_qsos, parallel_max_tx_hz);
     if (max_parallel_qsos > 1 && reply_on_rx_frequency)
         throw std::invalid_argument("Parallel QSOs require fixed TX offsets");
     if (ptt_lead_ms < 0 || ptt_lead_ms > 1000 ||
@@ -203,9 +229,14 @@ Config Config::load(const std::filesystem::path& path)
     value.decode.depth = json.value("decode_depth", value.decode.depth);
     value.tx_hz = json.value("tx_hz", value.tx_hz);
     if (const auto count = json.find("max_parallel_qsos"); count != json.end()) {
-        if (!count->is_number_integer() || *count < 1 || *count > 1 + (4900 - 200) / parallel_qso_spacing(value.mode))
-            throw std::invalid_argument("max_parallel_qsos must be a positive integer within the available TX range");
+        if (!count->is_number_integer() || *count < 1 || *count > parallel_qso_limit)
+            throw std::invalid_argument(parallel_qso_count_error);
         value.max_parallel_qsos = count->get<int>();
+    }
+    if (const auto ceiling = json.find("parallel_max_tx_hz"); ceiling != json.end()) {
+        if (!ceiling->is_number_integer() || *ceiling < parallel_tx_wrap_hz || *ceiling > 4900)
+            throw std::invalid_argument(parallel_tx_limit_error);
+        value.parallel_max_tx_hz = ceiling->get<int>();
     }
     value.reply_on_rx_frequency = json.value("reply_on_rx_frequency", value.reply_on_rx_frequency);
     value.ptt_lead_ms = json.value("ptt_lead_ms", value.ptt_lead_ms);
