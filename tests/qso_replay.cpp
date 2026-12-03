@@ -5,6 +5,7 @@
 #include <atomic>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -183,7 +184,8 @@ struct Replay {
         return completion;
     }
 
-    ft8multi::Decode rx(int number, std::string_view message, std::string_view second = {}, int frequency_hz = 1500)
+    ft8multi::Decode rx(int number, std::string_view message, std::string_view second = {},
+                       int frequency_hz = 1500, bool weak_signal = false)
     {
         const auto wave = ft8multi::encode(mode, message, frequency_hz);
         std::vector<ft8multi::Sample> pcm(ft8multi::sample_index(ft8multi::Time(period)));
@@ -193,6 +195,15 @@ struct Replay {
             const auto other = ft8multi::encode(mode, second, 1950);
             std::transform(wave.samples.begin(), wave.samples.end(), other.samples.begin(), signal_start,
                 [](ft8multi::Sample a, ft8multi::Sample b) { return static_cast<ft8multi::Sample>((a + b) / 2); });
+        }
+        if (weak_signal) {
+            // Fixed integer noise keeps the weak FT4 acknowledgment repeatable across runs.
+            std::mt19937 random(3);
+            for (auto& sample : pcm) {
+                int noise = 0;
+                for (int i = 0; i < 4; ++i) noise += static_cast<int>(random() & 1023U) - 512;
+                sample = static_cast<ft8multi::Sample>(sample / 24 + noise * 14250 / 1024);
+            }
         }
         const auto origin = slot(number);
         const auto cutoff = mode == ft8multi::Mode::FT4 ? 6048ms : 11808ms;
@@ -265,7 +276,7 @@ void calling(ft8multi::Mode mode, bool receives_report)
           "CQ QSO must log a locator only when received");
 }
 
-void answering(ft8multi::Mode mode)
+void answering(ft8multi::Mode mode, std::string_view acknowledgment = "RR73")
 {
     Replay run(mode);
     run.arm();
@@ -278,8 +289,24 @@ void answering(ft8multi::Mode mode)
     const int frequency_hz = peer == "W9XYZ" ? 1500 : 1950;
     run.rx(2, "K1ABC " + peer + " -10", {}, frequency_hz);
     run.tx(3, ft8multi::Kind::RogerReport);
-    run.rx(4, "K1ABC " + peer + " RR73", {}, frequency_hz);
-    run.tx(5, ft8multi::Kind::SignOff);
+    run.rx(4, "K1ABC " + peer + " " + std::string(acknowledgment), {}, frequency_hz);
+    check(run.tx(5, ft8multi::Kind::SignOff).text == peer + " K1ABC 73", "Sign-off must address the CQ station");
+    run.await_event([](const auto& e) { return e.type == EventType::LogSaved; }, "QSO logged after 73");
+}
+
+void weak_ft4_rrr()
+{
+    Replay run(ft8multi::Mode::FT4);
+    run.arm();
+    run.set_auto(ft8multi::AutoMode::AnswerCQ);
+    run.rx(0, "CQ W9XYZ EN50");
+    run.tx(1, ft8multi::Kind::Locator);
+    run.rx(2, "K1ABC W9XYZ -10");
+    run.tx(3, ft8multi::Kind::RogerReport);
+    const auto acknowledgment = run.rx(4, "K1ABC W9XYZ RRR", {}, 1500, true);
+    check(acknowledgment.ap == 4, "Weak RRR must be decoded by the RRR AP pass");
+    check(run.tx(5, ft8multi::Kind::SignOff).text == "W9XYZ K1ABC 73", "Weak RRR must trigger the final 73");
+    run.await_event([](const auto& e) { return e.type == EventType::LogSaved; }, "QSO logged after weak RRR");
 }
 
 void free_text(ft8multi::Mode mode)
@@ -758,15 +785,15 @@ void ft8_ack_replaces_retry()
     check(run.tx(5, ft8multi::Kind::SignOff).text == "RV3DBK DJ0ABR 73", "77-bit sign-off after repeated RR73");
 }
 
-void ft8_late_ack_same_slot()
+void ft8_late_ack_same_slot(std::string_view acknowledgment)
 {
     Replay run(ft8multi::Mode::FT8, "DJ0ABR");
     ft8_start_r_report(run);
 
-    late_ft8_rx(run, 2, "DJ0ABR RV3DBK RR73", 700ms);
+    late_ft8_rx(run, 2, "DJ0ABR RV3DBK " + std::string(acknowledgment), 700ms);
     run.await_event([](const auto& e) {
         return e.type == EventType::StateChanged && e.state == ft8multi::State::Closing;
-    }, "late RR73 advancing to sign-off");
+    }, "late acknowledgment advancing to sign-off");
     run.complete_tx(take_late_ft8_reply(run, 3, ft8multi::Kind::SignOff));
 }
 
@@ -1131,6 +1158,7 @@ try {
         calling(mode, false);
         calling(mode, true);
         answering(mode);
+        answering(mode, "RRR");
         direct_answer(mode, "DJ0ABR DL1ABC", false);
         direct_answer(mode, "DJ0ABR DL1ABC JO43", false);
         direct_answer(mode, "DJ0ABR DL1ABC -12", true);
@@ -1157,9 +1185,12 @@ try {
     decode_transmit_slot();
     std::cout << "Full-duplex decoding published the transmit slot without triggering an automatic reply\n";
     ft8_ack_replaces_retry();
-    ft8_late_ack_same_slot();
+    ft8_late_ack_same_slot("RR73");
+    ft8_late_ack_same_slot("RRR");
     ft8_ack_during_retry();
-    std::cout << "FT8 RR73 replaced a planned retry and advanced to 73 with late decodes\n";
+    std::cout << "Late FT8 acknowledgments advanced to 73\n";
+    weak_ft4_rrr();
+    std::cout << "Weak FT4 RRR decoded with AP and triggered the final 73\n";
     late_ft8_auto_answer("CQ W9XYZ EN50", ft8multi::Kind::Locator, ft8multi::State::WaitingForReport);
     late_ft8_auto_answer("K1ABC W9XYZ EN50", ft8multi::Kind::Report, ft8multi::State::WaitingForRogerReport);
     late_ft8_report();

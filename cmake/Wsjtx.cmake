@@ -72,6 +72,15 @@ string(REPLACE "if(ndepth.eq.1) npasses=3" "if(ndepth.eq.1 .or. .not.allow_ap) n
 # The unused, uninitialized date fields belong to the application layer.
 string(REPLACE "      hhmmss=cdatetime0(8:13)" "" source "${source}")
 string(REGEX REPLACE "(do icand=1,ncand)" "\\1\n            if(codec_should_stop()) return" source "${source}")
+# While waiting for the acknowledgment, try the RRR payload after RR73.
+string(REPLACE "nappasses(3)=2" "nappasses(3)=3" source "${source}")
+string(REPLACE "naptypes(3,1:4)=(/3,6,0,0/)" "naptypes(3,1:4)=(/3,6,4,0/)" source "${source}")
+string(REPLACE "                           if(iaptype.eq.6) llrd(1:77)=apmag*apbits(1:77)"
+  [=[                           if(iaptype.eq.4) then
+                              llrd(1:58)=apmag*apbits(1:58)
+                              llrd(59:77)=apmag*mrrr
+                           endif
+                           if(iaptype.eq.6) llrd(1:77)=apmag*apbits(1:77)]=] source "${source}")
 write_wsjtx(ft4_decode source)
 
 # TX uses distinct copies of routines with Fortran SAVE/module state. A long RX
