@@ -463,6 +463,31 @@ void manual_direct_answer(ft8multi::Mode mode)
     run.finished(ft8multi::Outcome::Completed);
 }
 
+void manual_selected_reply(ft8multi::Mode mode, std::string_view incoming, ft8multi::Kind kind,
+                           std::string_view expected)
+{
+    Replay run(mode, "DJ0ABR");
+    run.arm();
+    auto selected = run.rx(0, incoming);
+    selected.snr_db = -8;
+    ft8multi::Command start(Type::StartQso);
+    start.peer = selected.message.source;
+    start.selected = selected;
+    check(run.engine->command(start), "enqueue clicked decode");
+
+    const auto reply = run.tx(1, kind);
+    check(reply.text == expected, "Wrong reply to clicked decode: " + std::string(incoming));
+    if (kind == ft8multi::Kind::RogerReport) {
+        run.rx(2, "DJ0ABR DL1ABC RR73");
+        run.tx(3, ft8multi::Kind::SignOff);
+    } else if (kind == ft8multi::Kind::RR73) {
+        run.rx(2, "DJ0ABR DL1ABC 73");
+        run.finished(ft8multi::Outcome::Completed);
+    }
+    if (kind != ft8multi::Kind::Locator)
+        run.await_event([](const auto& e) { return e.type == EventType::LogSaved; }, "QSO from a clicked decode logged");
+}
+
 void call_from_old_decode(ft8multi::Mode mode)
 {
     const ft8multi::Time received(12h + 25min + 30s);
@@ -1163,6 +1188,12 @@ try {
         direct_answer(mode, "DJ0ABR DL1ABC JO43", false);
         direct_answer(mode, "DJ0ABR DL1ABC -12", true);
         manual_direct_answer(mode);
+        manual_selected_reply(mode, "CQ DL1ABC JO43", ft8multi::Kind::Locator, "DL1ABC DJ0ABR FN42");
+        manual_selected_reply(mode, "DJ0ABR DL1ABC -12", ft8multi::Kind::RogerReport, "DL1ABC DJ0ABR R-08");
+        manual_selected_reply(mode, "DJ0ABR DL1ABC RRR", ft8multi::Kind::SignOff, "DL1ABC DJ0ABR 73");
+        manual_selected_reply(mode, "DJ0ABR DL1ABC RR73", ft8multi::Kind::SignOff, "DL1ABC DJ0ABR 73");
+        manual_selected_reply(mode, "DJ0ABR DL1ABC R-12", ft8multi::Kind::RR73, "DL1ABC DJ0ABR RR73");
+        manual_selected_reply(mode, "W9XYZ DL1ABC RRR", ft8multi::Kind::Locator, "DL1ABC DJ0ABR FN42");
         call_from_old_decode(mode);
         free_text(mode);
         std::cout << "FT" << static_cast<int>(mode) << " one-slot free text passed\n";

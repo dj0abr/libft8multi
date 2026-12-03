@@ -479,6 +479,25 @@ struct Transceiver::Impl {
         if (has_report) qso.contact.received = row.message.value;
     }
 
+    bool resume_selected_qso(std::list<Qso>::iterator item, const Decode& row, Time slot)
+    {
+        if (row.message.destination != config.callsign) return false;
+        switch (row.message.kind) {
+        case Kind::RogerReport:
+            item->state = State::WaitingForRogerReport;
+            break;
+        case Kind::RRR:
+        case Kind::RR73:
+            item->state = State::WaitingForAcknowledgment;
+            break;
+        default:
+            return false;
+        }
+        item->contact.start = row.slot;
+        apply_reply(item, row, slot);
+        return true;
+    }
+
     int available_offset() const
     {
         for (const int frequency : tx_offsets) {
@@ -489,7 +508,7 @@ struct Transceiver::Impl {
     }
 
     void start_qso(std::string peer, const std::optional<Decode>& selected,
-                   std::optional<unsigned> wanted, Time now)
+                   std::optional<unsigned> wanted, Time now, bool resume_selection = false)
     {
         if (!supported_peer(peer))
             throw std::invalid_argument("A standard FT4/FT8 QSO requires one standard callsign");
@@ -502,14 +521,18 @@ struct Transceiver::Impl {
         const auto rx_hz = selected ? std::optional(selected->frequency_hz) : std::nullopt;
         const int frequency = config.reply_on_rx_frequency && rx_hz
             ? std::clamp(static_cast<int>(std::lround(*rx_hz)), 200, 4900) : available_offset();
-        auto& qso = qsos.emplace_back(Qso{State::WaitingForReport, active_parity, std::move(peer), rx_hz,
-                                          frequency, now + seconds(config.qso_timeout_seconds), {}, 0, false, false, {}});
+        const auto item = qsos.emplace(qsos.end(), Qso{State::WaitingForReport, active_parity, std::move(peer),
+                                                     rx_hz, frequency, now + seconds(config.qso_timeout_seconds),
+                                                     {}, 0, false, false, {}});
+        auto& qso = *item;
         try {
             qso.contact.dial_frequency_hz = dial_frequency_hz;
             qso.contact.rx_dial_frequency_hz = rx_dial_frequency_hz;
             if (selected && (selected->message.kind == Kind::CQ || selected->message.kind == Kind::Locator) &&
                 detail::locator_valid(selected->message.value))
                 qso.contact.locator = selected->message.value;
+
+            if (resume_selection && selected && resume_selected_qso(item, *selected, slot)) return;
 
             std::string calls = qso.peer + " " + config.callsign;
             if (selected && is_direct_call(selected->message)) {
@@ -520,7 +543,7 @@ struct Transceiver::Impl {
                     selected ? QsoTransmission::Reply : QsoTransmission::Initial);
             }
         } catch (...) {
-            qsos.pop_back();
+            qsos.erase(item);
             throw;
         }
     }
@@ -594,6 +617,7 @@ struct Transceiver::Impl {
                 start_cq(now, cmd.tx_parity);
                 return;
             }
+            const bool explicit_selection = cmd.selected.has_value();
             if (cmd.selected && cmd.peer.empty()) cmd.peer = cmd.selected->message.source;
             cmd.peer = detail::canonical(cmd.peer);
             if (!detail::callsign_valid(cmd.peer) || cmd.peer == config.callsign)
@@ -619,7 +643,7 @@ struct Transceiver::Impl {
                 }
             }
             if (joining && !cmd.tx_parity) cmd.tx_parity = qsos.front().parity;
-            start_qso(std::move(cmd.peer), cmd.selected, cmd.tx_parity, now);
+            start_qso(std::move(cmd.peer), cmd.selected, cmd.tx_parity, now, explicit_selection);
             return;
         }
         note(Event::Type::StateChanged);
