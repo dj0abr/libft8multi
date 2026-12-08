@@ -72,6 +72,13 @@ clock to be synchronized to UTC.
 `command()` returns `true` when it queues a command. Read the events to
 determine the result.
 
+With `Config::reply_on_rx_frequency` enabled, a QSO started from a decode
+uses the receive offset rounded to the nearest hertz. This also applies
+when `StartQso` starts a fresh exchange from an older decode. Manual
+selections outside the configured decode range are rejected and automatic
+CQ answering skips those decodes. An outgoing CQ uses the first offset
+from the configured TX grid.
+
 | Data | Fields |
 | --- | --- |
 | RX or TX `Event` | `utc` is the UTC slot time. `mode` and `frequency_hz` give the mode and audio frequency in Hz. RX data is in `rx` and TX data is in `tx`. For TX, `audio_start` holds the start time reported by the adapter. |
@@ -82,15 +89,21 @@ determine the result.
 ## Parallel FT4 and FT8
 
 Set `Config::max_parallel_qsos` to an integer from one to three when constructing
-the transceiver. With a value above one, keep `reply_on_rx_frequency`
-false. Offsets start at `tx_hz` and are spaced by 250 Hz in FT4 or 50 Hz
-in FT8, in the order the contacts are accepted. In parallel mode the first offset
-above `Config::parallel_max_tx_hz` wraps to 300 Hz and the spacing continues
-from there. Set this upper limit low enough to include the full signal in the
-radio's transmit passband. `parallel_tx_offsets` returns the planned assignment
-order. An active station
-keeps its offset. A manual `StartQso` can join existing contacts when
-an offset is free and the TX parity matches.
+the transceiver. The fixed TX offsets start at `tx_hz` and are spaced by
+250 Hz in FT4 or 50 Hz in FT8. The first offset above
+`Config::parallel_max_tx_hz` wraps to 300 Hz and the spacing continues from
+there. Set the upper limit to leave room for the full signal in the radio's
+transmit passband. `parallel_tx_offsets` returns the fixed assignment order.
+
+With `reply_on_rx_frequency` enabled, each contact uses its own rounded
+receive offset. The offset must fit within the decode range and the
+parallel TX limit. Each active TX offset must have at least 250 Hz of
+separation in FT4 or 50 Hz in FT8. Automatic answering skips candidates
+that fail those checks. Manual selection reports the reason for rejection.
+When no decode is available, a manual `StartQso` can use a free fixed
+offset that satisfies the same separation. It can join existing contacts
+when the TX parity matches. Each active contact keeps its TX offset until
+the QSO ends.
 
 `AutoMode::CallCQ` sends one CQ and accepts up to the configured number of
 responders from its reply slot. `AutoMode::AnswerCQ` can accept up to the

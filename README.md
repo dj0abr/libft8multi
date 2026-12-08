@@ -96,11 +96,13 @@ messages for each station.
 ## Parallel FT4 and FT8
 
 Set `"mode": "FT4"` or `"FT8"`, `"tx_hz": 1500` and `"max_parallel_qsos": 3` in
-`config.json`, with `"reply_on_rx_frequency": false`. Use the automatic
-**Call CQ** mode to answer up to three callers from the same receive slot.
-The audio offsets are 1500, 1750 and 2000 Hz in FT4, or 1500, 1550 and
-1600 Hz in FT8. The first accepted caller gets the first free offset in the planned order. Each station keeps its offset until
-the QSO ends, even when another QSO finishes earlier.
+`config.json`. Use the automatic **Call CQ** mode to answer up to three
+callers from the same receive slot. With fixed offsets, the audio offsets
+are 1500, 1750 and 2000 Hz in FT4, or 1500, 1550 and 1600 Hz in FT8.
+Set `"reply_on_rx_frequency": true` to answer each station on its own
+rounded receive offset. Receive offsets must fit within the transmit range
+and have at least 250 Hz of separation in FT4 or 50 Hz in FT8.
+Each station keeps its offset until the QSO ends.
 
 The default limit is one. The library accepts a maximum of three QSOs in
 both modes. Set `parallel_max_tx_hz` to the highest usable tone start for the

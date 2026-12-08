@@ -498,17 +498,40 @@ struct Transceiver::Impl {
         return true;
     }
 
+    bool offset_available(int frequency, const Qso* replacing = nullptr) const
+    {
+        const int spacing = parallel_qso_spacing(mode);
+        return std::none_of(qsos.begin(), qsos.end(), [&](const Qso& qso) {
+            return &qso != replacing && std::abs(qso.tx_hz - frequency) < spacing;
+        });
+    }
+
     int available_offset() const
     {
         for (const int frequency : tx_offsets) {
-            if (std::none_of(qsos.begin(), qsos.end(), [frequency](const Qso& qso) { return qso.tx_hz == frequency; }))
-                return frequency;
+            if (offset_available(frequency)) return frequency;
         }
         throw std::runtime_error("No TX offset available");
     }
 
+    std::optional<int> reply_tx_offset(float rx_hz) const
+    {
+        const auto offset = static_cast<int>(std::lround(rx_hz));
+        const int max_hz = parallel() ? std::min(config.decode.max_hz, config.parallel_max_tx_hz) : config.decode.max_hz;
+        if (offset < config.decode.min_hz || offset > max_hz) return std::nullopt;
+        return offset;
+    }
+
+    std::optional<int> available_reply_offset(float rx_hz, const Qso* replacing = nullptr) const
+    {
+        const auto offset = reply_tx_offset(rx_hz);
+        if (!offset || !offset_available(*offset, replacing)) return std::nullopt;
+        return offset;
+    }
+
     void start_qso(std::string peer, const std::optional<Decode>& selected,
-                   std::optional<unsigned> wanted, Time now, bool resume_selection = false)
+                   std::optional<unsigned> wanted, Time now, std::optional<int> reply_tx_hz,
+                   bool resume_selection = false)
     {
         if (!supported_peer(peer))
             throw std::invalid_argument("A standard FT4/FT8 QSO requires one standard callsign");
@@ -518,9 +541,10 @@ struct Transceiver::Impl {
             throw std::invalid_argument("Parallel QSOs must use the same TX parity");
         if (std::any_of(qsos.begin(), qsos.end(), [&](const Qso& qso) { return qso.peer == peer; }))
             throw std::runtime_error("A QSO with this station is already active");
+        if (reply_tx_hz && !offset_available(*reply_tx_hz))
+            throw std::invalid_argument("Receive offset is too close to an active QSO");
         const auto rx_hz = selected ? std::optional(selected->frequency_hz) : std::nullopt;
-        const int frequency = config.reply_on_rx_frequency && rx_hz
-            ? std::clamp(static_cast<int>(std::lround(*rx_hz)), 200, 4900) : available_offset();
+        const int frequency = reply_tx_hz ? *reply_tx_hz : available_offset();
         const auto item = qsos.emplace(qsos.end(), Qso{State::WaitingForReport, active_parity, std::move(peer),
                                                      rx_hz, frequency, now + seconds(config.qso_timeout_seconds),
                                                      {}, 0, false, false, {}});
@@ -629,21 +653,27 @@ struct Transceiver::Impl {
                 });
                 if (item != recent.rend() && now - item->slot < 2 * slot_duration(mode)) cmd.selected = *item;
             }
+            std::optional<int> reply_tx_hz;
             if (cmd.selected) {
                 const auto& row = *cmd.selected;
                 if (row.mode != mode || row.message.source != cmd.peer || !std::isfinite(row.frequency_hz) ||
                     row.frequency_hz < 100 || row.frequency_hz > 5200 ||
                     row.slot > now || row.slot != slot_start(mode, row.slot))
                     throw std::invalid_argument("Selected decode does not match the station, mode or slot");
+                if (config.reply_on_rx_frequency) {
+                    reply_tx_hz = reply_tx_offset(row.frequency_hz);
+                    if (!reply_tx_hz)
+                        throw std::invalid_argument("Selected receive offset is outside the configured TX range");
+                }
                 const auto period = slot_duration(mode);
                 if (now - row.slot >= 2 * period) {
-                    // Start a new call on the opposite slot parity after the old exchange has aged out.
+                    // Keep the offset and opposite parity when starting a fresh exchange.
                     cmd.tx_parity = parity(mode, row.slot + period);
                     cmd.selected.reset();
                 }
             }
             if (joining && !cmd.tx_parity) cmd.tx_parity = qsos.front().parity;
-            start_qso(std::move(cmd.peer), cmd.selected, cmd.tx_parity, now, explicit_selection);
+            start_qso(std::move(cmd.peer), cmd.selected, cmd.tx_parity, now, reply_tx_hz, explicit_selection);
             return;
         }
         note(Event::Type::StateChanged);
@@ -690,7 +720,12 @@ struct Transceiver::Impl {
                                      (direct || (message.kind == Kind::CQ && !worked)) &&
                                      ((qsos.empty() && !scheduled) || (parallel() && admission_slot == row.slot));
             if (more_cq_replies || auto_answer) {
-                start_qso(message.source, row, std::nullopt, now);
+                std::optional<int> reply_tx_hz;
+                if (config.reply_on_rx_frequency) {
+                    reply_tx_hz = available_reply_offset(row.frequency_hz);
+                    if (!reply_tx_hz) return;
+                }
+                start_qso(message.source, row, std::nullopt, now, reply_tx_hz);
                 if (auto_answer) admission_slot = row.slot;
             }
             return;
@@ -699,6 +734,8 @@ struct Transceiver::Impl {
         if (ignore_qso_replies.load() || message.destination != config.callsign ||
             (qso.rx_hz && std::abs(row.frequency_hz - *qso.rx_hz) > 75.f) ||
             !expects_reply(qso, message)) return;
+        if (qso.state == State::CallingCQ && parallel() && config.reply_on_rx_frequency &&
+            !available_reply_offset(row.frequency_hz, &qso)) return;
         if (mode == Mode::FT8) {
             // The previous transmission may already have a retry scheduled.
             if (qso.attempts == 0 || row.slot <= qso.last_sent || parity(mode, row.slot) == qso.parity ||
@@ -744,8 +781,10 @@ struct Transceiver::Impl {
         const auto kind = message.kind;
         const auto state = qso.state;
         if (state == State::CallingCQ) {
-            if (config.reply_on_rx_frequency)
-                qso.tx_hz = std::clamp(static_cast<int>(std::lround(row.frequency_hz)), 200, 4900);
+            if (config.reply_on_rx_frequency) {
+                if (const auto offset = available_reply_offset(row.frequency_hz, &qso)) qso.tx_hz = *offset;
+                else if (parallel()) return;
+            }
             qso.peer = message.source;
             qso.rx_hz = row.frequency_hz;
             try {

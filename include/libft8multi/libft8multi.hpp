@@ -78,6 +78,7 @@ struct Config {
     Mode mode = Mode::FT8;
     DecodeOptions decode;
     int tx_hz = 1500;
+    // Reply on the rounded RX offset within the decode range and applicable parallel TX limits.
     bool reply_on_rx_frequency = false;
     int ptt_lead_ms = 120;
     int ft8_late_ms = 180;
@@ -91,7 +92,7 @@ struct Config {
     std::int64_t rx_dial_frequency_hz = 0;
     std::string prop_mode;
     std::string sat_name;
-    int max_parallel_qsos = 1; // Range 1 to 3. Values above one require fixed TX offsets.
+    int max_parallel_qsos = 1; // Range 1 to 3.
     int parallel_max_tx_hz = 4900; // Highest tone start in parallel mode, after reserving the signal width.
 
     static Config load(const std::filesystem::path& path);

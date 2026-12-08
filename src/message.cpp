@@ -196,8 +196,6 @@ void Config::validate() const
         (!detail::callsign_valid(callsign) || !detail::locator_valid(locator)))
         throw std::invalid_argument("Invalid callsign or Maidenhead locator");
     parallel_tx_offsets(mode, tx_hz, max_parallel_qsos, parallel_max_tx_hz);
-    if (max_parallel_qsos > 1 && reply_on_rx_frequency)
-        throw std::invalid_argument("Parallel QSOs require fixed TX offsets");
     if (ptt_lead_ms < 0 || ptt_lead_ms > 1000 ||
         ft4_late_ms < 0 || ft4_late_ms > 200 || ft8_late_ms < 0 || ft8_late_ms > 400 ||
         qso_timeout_seconds < 30 || qso_timeout_seconds > 3600)

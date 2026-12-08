@@ -3,6 +3,7 @@
 #include <libft8multi/libft8multi.hpp>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <random>
@@ -58,7 +59,7 @@ struct Replay {
     explicit Replay(ft8multi::Mode requested, std::string own = "K1ABC",
                     std::filesystem::path log = {}, ft8multi::Time start = ft8multi::Time(12h),
                     milliseconds ptt_lead = 120ms, bool satellite = false, int max_parallel_qsos = 1,
-                    int tx_hz = 1500, int parallel_max_tx_hz = 4900)
+                    int tx_hz = 1500, int parallel_max_tx_hz = 4900, bool reply_on_rx_frequency = false)
         : clock{.origin = start}, mode(requested), period(ft8multi::slot_duration(mode)),
           nominal(mode == ft8multi::Mode::FT4 ? 300ms : 500ms),
           late(mode == ft8multi::Mode::FT4 ? 100ms : 180ms), lead(ptt_lead)
@@ -70,6 +71,7 @@ struct Replay {
         config.max_parallel_qsos = max_parallel_qsos;
         config.tx_hz = tx_hz;
         config.parallel_max_tx_hz = parallel_max_tx_hz;
+        config.reply_on_rx_frequency = reply_on_rx_frequency;
         config.decode = {600, 2600, 2};
         config.ptt_lead_ms = static_cast<int>(lead.count());
         config.dial_frequency_hz = 14074000;
@@ -488,10 +490,10 @@ void manual_selected_reply(ft8multi::Mode mode, std::string_view incoming, ft8mu
         run.await_event([](const auto& e) { return e.type == EventType::LogSaved; }, "QSO from a clicked decode logged");
 }
 
-void call_from_old_decode(ft8multi::Mode mode)
+void call_from_old_decode(ft8multi::Mode mode, bool reply_on_rx_frequency)
 {
     const ft8multi::Time received(12h + 25min + 30s);
-    Replay run(mode, "DJ0ABR", {}, received);
+    Replay run(mode, "DJ0ABR", {}, received, 120ms, false, 1, 1500, 4900, reply_on_rx_frequency);
     run.arm();
     run.clock.advance(received + 58s);
 
@@ -502,7 +504,7 @@ void call_from_old_decode(ft8multi::Mode mode)
     selected.slot = received;
     selected.message = ft8multi::parse_message("DJ0ABR RD4AAK -05");
     selected.snr_db = -4;
-    selected.frequency_hz = 1104;
+    selected.frequency_hz = 1104.6f;
     start.selected = selected;
     check(run.engine->command(start), "enqueue call from an older decode");
     run.await_event([](const auto& e) {
@@ -510,8 +512,56 @@ void call_from_old_decode(ft8multi::Mode mode)
     }, "fresh exchange with the station from the old decode");
 
     const auto first = mode == ft8multi::Mode::FT4 ? 9 : 5;
-    check(run.tx(first, ft8multi::Kind::Locator).destination == "RD4AAK",
+    const auto playback = run.await_tx(first, ft8multi::Kind::Locator);
+    check(playback.frame->message.destination == "RD4AAK",
           "Call must use the first available slot opposite to the selected decode");
+    check(playback.frequency_hz == (reply_on_rx_frequency ? 1105 : 1500),
+          "Fresh exchange must use the configured offset policy for the selected decode");
+}
+
+void reply_on_receive_offset(ft8multi::Mode mode)
+{
+    Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 1, 1500, 4900, true);
+    run.arm();
+    run.set_auto(ft8multi::AutoMode::AnswerCQ);
+
+    // The frequency estimate can lie outside the decoder's nominal search range.
+    const auto outside = run.rx(0, "CQ W9XYZ EN50", {}, 596);
+    check(std::lround(outside.frequency_hz) < 600, "Expected an offset below the configured range");
+    ft8multi::Command start(Type::StartQso);
+    start.selected = outside;
+    start.request_id = 1;
+    check(run.engine->command(start), "enqueue clicked decode outside the offset range");
+    const auto rejected = run.await_event([](const auto& event) {
+        return event.type == EventType::CommandRejected && event.request_id == 1;
+    }, "out-of-range selection rejected");
+    check(rejected.detail == "Selected receive offset is outside the configured TX range" &&
+          rejected.state == ft8multi::State::Receiving && rejected.armed &&
+          rejected.automatic == ft8multi::AutoMode::AnswerCQ,
+          "An unusable RX offset must leave auto-answer ready for the next CQ");
+
+    const auto cq = run.rx(1, "CQ W6LAA CM87", {}, 1800);
+    const auto playback = run.await_tx(2, ft8multi::Kind::Locator);
+    const auto offset = std::lround(cq.frequency_hz);
+    check(playback.frame->message.destination == "W6LAA" && playback.frequency_hz == offset,
+          "Auto-answer must transmit at the rounded CQ offset");
+    run.complete_tx(playback);
+    run.rx(3, "K1ABC W6LAA -12", {}, 1820);
+    check(run.await_tx(4, ft8multi::Kind::RogerReport).frequency_hz == offset,
+          "Later replies must keep the original QSO offset");
+}
+
+void own_cq_uses_configured_offset(ft8multi::Mode mode)
+{
+    Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 1, 1500, 4900, true);
+    run.arm();
+    run.set_auto(ft8multi::AutoMode::CallCQ);
+    const auto cq = run.await_tx(0, ft8multi::Kind::CQ);
+    check(cq.frequency_hz == 1500, "Our own CQ must use the configured TX offset");
+    run.complete_tx(cq);
+    const auto answer = run.rx(1, "K1ABC W9XYZ EN50", {}, 1800);
+    check(run.await_tx(2, ft8multi::Kind::Report).frequency_hz == std::lround(answer.frequency_hz),
+          "A report to a station that answered our CQ uses the RX offset");
 }
 
 void learn_hash(ft8multi::Mode mode)
@@ -916,7 +966,7 @@ void cq_timing(ft8multi::Mode mode)
 }
 using PeerMessage = std::pair<std::string_view, int>;
 
-void receive_parallel(Replay& run, int number, std::initializer_list<PeerMessage> messages)
+std::vector<ft8multi::Decode> receive_parallel(Replay& run, int number, std::initializer_list<PeerMessage> messages)
 {
     const auto origin = run.slot(number);
     const auto start = ft8multi::sample_index(ft8multi::Time(run.nominal));
@@ -937,10 +987,13 @@ void receive_parallel(Replay& run, int number, std::initializer_list<PeerMessage
         const auto length = std::min<std::int64_t>(ft8multi::sample_rate, count - offset);
         check(run.engine->submit_audio(first + offset, std::span(pcm).subspan(offset, length)), "Parallel RX rejected");
     }
+    std::vector<ft8multi::Decode> received;
     run.await_event([&](const auto& event) {
-        if (event.rx && event.rx->slot == origin) pending.erase(event.rx->message.text);
+        if (event.rx && event.rx->slot == origin && pending.erase(event.rx->message.text))
+            received.push_back(*event.rx);
         return pending.empty();
     }, "all input messages from slot " + std::to_string(number));
+    return received;
 }
 
 ft8multi::Playback take_parallel(Replay& run, int slot, std::size_t count,
@@ -1018,12 +1071,14 @@ void parallel_config()
           "FT4 must support three parallel QSOs");
     check(load(R"("mode":"FT4","tx_hz":4650,"max_parallel_qsos":2)").max_parallel_qsos == 2,
           "Parallel FT4 configuration was not loaded");
+    const auto follow_rx = load(R"("max_parallel_qsos":3,"reply_on_rx_frequency":true)");
+    check(follow_rx.max_parallel_qsos == 3 && follow_rx.reply_on_rx_frequency,
+          "Parallel QSO configuration must allow receive offsets");
     for (const auto* invalid : {R"("max_parallel_qsos":0)", R"("max_parallel_qsos":2.5)",
                                 R"("mode":"FT4","tx_hz":1500,"max_parallel_qsos":4)",
                                 R"("mode":"FT8","tx_hz":1500,"max_parallel_qsos":4)",
                                 R"("parallel_max_tx_hz":299)",
-                                R"("mode":"FT4","tx_hz":650,"parallel_max_tx_hz":700,"max_parallel_qsos":3)",
-                                R"("max_parallel_qsos":2,"reply_on_rx_frequency":true)"}) {
+                                R"("mode":"FT4","tx_hz":650,"parallel_max_tx_hz":700,"max_parallel_qsos":3)"}) {
         try {
             load(invalid);
         } catch (const std::invalid_argument&) {
@@ -1163,6 +1218,113 @@ void parallel_capacity_and_abort(ft8multi::Mode mode)
               actions.front().tx.id == tx.id, "Abort must cancel the shared playback once");
 }
 
+void check_receive_offsets(const ft8multi::Playback& reply, const std::vector<ft8multi::Decode>& received)
+{
+    for (const auto& stream : reply.streams) {
+        const auto row = std::find_if(received.begin(), received.end(), [&](const auto& decode) {
+            return decode.message.source == stream.message.destination;
+        });
+        check(row != received.end() && stream.frequency_hz == std::lround(row->frequency_hz),
+              "Every QSO must use its own rounded receive offset");
+    }
+}
+
+void parallel_receive_offsets(ft8multi::Mode mode)
+{
+    using ft8multi::Kind;
+    Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 3, 1500, 2100, true);
+    run.arm();
+    run.set_auto(ft8multi::AutoMode::AnswerCQ);
+
+    const auto spacing = ft8multi::parallel_qso_spacing(mode);
+    const auto cqs = receive_parallel(run, 0, {
+        {"CQ W9XYZ EN50", 1090}, {"CQ N0ABC EN51", 1090 + spacing - 5},
+        {"CQ K9XYZ EN52", 1900}, {"CQ W6LAA CM87", 2380}});
+    const auto replies = take_parallel(run, 1, 2);
+    const auto& low = replies.streams[0];
+    const auto& high = replies.streams[1];
+    check((low.message.destination == "W9XYZ" || low.message.destination == "N0ABC") &&
+          high.message.destination == "K9XYZ",
+          "Auto-answer must skip the colliding CQ and the CQ above the parallel TX ceiling");
+    check_receive_offsets(replies, cqs);
+
+    complete_parallel(run, replies);
+    const std::string first_report = "K1ABC " + low.message.destination + " -12";
+    const std::string second_report = "K1ABC " + high.message.destination + " -08";
+    receive_parallel(run, 2, {{first_report, static_cast<int>(low.frequency_hz) + 15},
+                             {second_report, static_cast<int>(high.frequency_hz) - 15}});
+    const auto rogers = take_parallel(run, 3, 2);
+    for (std::size_t index = 0; index < rogers.streams.size(); ++index) {
+        const auto& before = replies.streams[index];
+        const auto& after = rogers.streams[index];
+        check(after.message.kind == Kind::RogerReport && after.message.destination == before.message.destination &&
+              after.frequency_hz == before.frequency_hz,
+              "A station moving on receive must keep its original transmit offset during the QSO");
+    }
+}
+
+void own_parallel_cq_uses_receive_offsets(ft8multi::Mode mode)
+{
+    Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 3, 1500, 2100, true);
+    run.arm();
+    run.set_auto(ft8multi::AutoMode::CallCQ);
+    const auto cq = run.await_tx(0, ft8multi::Kind::CQ);
+    check(cq.streams.size() == 1 && cq.frequency_hz == 1500, "Own CQ uses one stream at the configured offset");
+    run.complete_tx(cq);
+
+    const auto calls = receive_parallel(run, 1, {
+        {"K1ABC W9XYZ EN50", 1100}, {"K1ABC K9XYZ EN52", 1900}, {"K1ABC W6LAA CM87", 2380}});
+    const auto reply = take_parallel(run, 2, 2);
+    check(reply.streams[0].message.destination == "W9XYZ" && reply.streams[1].message.destination == "K9XYZ",
+          "Own CQ must only accept callers within the parallel TX range");
+    check_receive_offsets(reply, calls);
+}
+
+void manual_parallel_receive_offsets(ft8multi::Mode mode)
+{
+    Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 3, 1500, 2100, true);
+    run.arm();
+    run.clock.advance(run.slot(1) - 1500ms);
+
+    const auto click = [&](std::uint64_t id, std::string_view message, float offset, std::string_view error = {}) {
+        ft8multi::Decode row;
+        row.mode = mode;
+        row.slot = run.slot(0);
+        row.message = ft8multi::parse_message(message);
+        row.frequency_hz = offset;
+        ft8multi::Command command{Type::StartQso};
+        command.request_id = id;
+        command.selected = std::move(row);
+        check(run.engine->command(command), "enqueue clicked CQ");
+        const auto result = run.await_event([&](const auto& event) {
+            return event.request_id == id &&
+                event.type == (error.empty() ? EventType::CommandApplied : EventType::CommandRejected);
+        }, "result of clicked CQ " + std::string(message));
+        if (!error.empty()) check(result.detail == error, "Unexpected rejection for clicked CQ");
+    };
+
+    const int spacing = ft8multi::parallel_qso_spacing(mode);
+    const int occupied = 1500 + spacing / 2;
+    click(1, "CQ W9XYZ EN50", occupied + 0.4f);
+    click(2, "CQ N0ABC EN51", occupied + spacing - 1, "Receive offset is too close to an active QSO");
+    click(3, "CQ W6LAA CM87", 2150, "Selected receive offset is outside the configured TX range");
+    click(4, "CQ K9XYZ EN52", 1120.6f);
+
+    // A caller without a decode still needs a free slot in the configured offset grid.
+    ft8multi::Command unselected{Type::StartQso};
+    unselected.peer = "K7ZOU";
+    unselected.request_id = 5;
+    check(run.engine->command(unselected), "enqueue call without a selected decode");
+    run.await_event([](const auto& event) {
+        return event.request_id == 5 && event.type == EventType::CommandApplied;
+    }, "call without a decode joined the current batch");
+    const auto playback = take_parallel(run, 1, 3);
+    check(playback.streams[0].message.destination == "K9XYZ" && playback.streams[0].frequency_hz == 1121 &&
+          playback.streams[1].message.destination == "W9XYZ" && playback.streams[1].frequency_hz == occupied &&
+          playback.streams[2].message.destination == "K7ZOU" && playback.streams[2].frequency_hz == 1500 + 2 * spacing,
+          "Manual contacts must retain selected offsets and skip occupied grid slots");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1173,8 +1335,11 @@ try {
             parallel_cq(mode);
             parallel_wrap(mode);
             parallel_capacity_and_abort(mode);
+            parallel_receive_offsets(mode);
+            own_parallel_cq_uses_receive_offsets(mode);
+            manual_parallel_receive_offsets(mode);
         }
-        std::cout << "Parallel FT4/FT8 exchange, offset grid, audio, ADIF, capacity and abort passed\n";
+        std::cout << "Parallel FT4/FT8 exchanges, fixed and receive offsets, audio, ADIF, capacity and abort passed\n";
         return 0;
     }
     for (auto mode : {ft8multi::Mode::FT4, ft8multi::Mode::FT8}) {
@@ -1194,7 +1359,10 @@ try {
         manual_selected_reply(mode, "DJ0ABR DL1ABC RR73", ft8multi::Kind::SignOff, "DL1ABC DJ0ABR 73");
         manual_selected_reply(mode, "DJ0ABR DL1ABC R-12", ft8multi::Kind::RR73, "DL1ABC DJ0ABR RR73");
         manual_selected_reply(mode, "W9XYZ DL1ABC RRR", ft8multi::Kind::Locator, "DL1ABC DJ0ABR FN42");
-        call_from_old_decode(mode);
+        call_from_old_decode(mode, false);
+        call_from_old_decode(mode, true);
+        reply_on_receive_offset(mode);
+        own_cq_uses_configured_offset(mode);
         free_text(mode);
         std::cout << "FT" << static_cast<int>(mode) << " one-slot free text passed\n";
         std::cout << "FT" << static_cast<int>(mode) << " directed calls passed\n";
