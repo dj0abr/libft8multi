@@ -1294,6 +1294,49 @@ void parallel_receive_offsets(ft8multi::Mode mode)
     }
 }
 
+void parallel_auto_refill(ft8multi::Mode mode, ft8multi::AutoMode automatic, bool reply_on_rx_frequency)
+{
+    using ft8multi::Kind;
+    Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 3, 1500, 2100, reply_on_rx_frequency);
+    run.arm();
+    run.set_auto(automatic);
+    receive_parallel(run, 0, {
+        {"K1ABC W9XYZ EN50", 1050}, {"CQ N0ABC EN51", 1500}, {"CQ K9XYZ EN52", 1950}});
+    const auto initial = take_parallel(run, 1, 3);
+    complete_parallel(run, initial);
+
+    receive_parallel(run, 2, {{"K1ABC W9XYZ R-11", 1050}, {"K1ABC N0ABC -12", 1500}});
+    const auto closing = take_parallel(run, 3, 3);
+    complete_parallel(run, closing);
+
+    const auto call = reply_on_rx_frequency ? "CQ W6LAA DM04" : "K1ABC W6LAA DM04";
+    const auto decoded = receive_parallel(run, 4, {
+        {call, 1200}, {"K1ABC K9XYZ -17", 1950}, {"K1ABC W9XYZ 73", 1050}});
+    const auto replacement = take_parallel(run, 5, 3);
+    const auto stream_for = [](const auto& playback, std::string_view peer) -> const ft8multi::TxStream& {
+        const auto stream = std::find_if(playback.streams.begin(), playback.streams.end(),
+            [&](const auto& stream) { return stream.message.destination == peer; });
+        check(stream != playback.streams.end(), "Missing parallel TX stream for " + std::string(peer));
+        return *stream;
+    };
+    const auto& new_contact = stream_for(replacement, "W6LAA");
+    check(new_contact.message.kind == (reply_on_rx_frequency ? Kind::Locator : Kind::Report),
+          "The free stream must carry the new automatic reply");
+    if (reply_on_rx_frequency) {
+        const auto row = std::find_if(decoded.begin(), decoded.end(),
+            [](const auto& row) { return row.message.source == "W6LAA"; });
+        check(row != decoded.end() && new_contact.frequency_hz == std::lround(row->frequency_hz),
+              "The new contact must use its receive offset");
+    } else {
+        check(new_contact.frequency_hz == stream_for(initial, "W9XYZ").frequency_hz,
+              "The new contact must reuse the freed fixed offset");
+    }
+    for (const auto* peer : {"N0ABC", "K9XYZ"}) {
+        check(stream_for(replacement, peer).frequency_hz == stream_for(initial, peer).frequency_hz,
+              "Existing contacts must keep their offsets while a free place is refilled");
+    }
+}
+
 void own_parallel_cq_uses_receive_offsets(ft8multi::Mode mode)
 {
     Replay run(mode, "K1ABC", {}, ft8multi::Time(12h), 120ms, false, 3, 1500, 2100, true);
@@ -1367,6 +1410,8 @@ try {
             parallel_wrap(mode);
             parallel_capacity_and_abort(mode);
             parallel_receive_offsets(mode);
+            parallel_auto_refill(mode, ft8multi::AutoMode::AnswerCQ, false);
+            parallel_auto_refill(mode, ft8multi::AutoMode::AnswerCQMin0Db, true);
             own_parallel_cq_uses_receive_offsets(mode);
             manual_parallel_receive_offsets(mode);
         }

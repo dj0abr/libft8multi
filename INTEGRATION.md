@@ -106,8 +106,9 @@ when the TX parity matches. Each active contact keeps its TX offset until
 the QSO ends.
 
 `AutoMode::CallCQ` sends one CQ and accepts up to the configured number of
-responders from its reply slot. `AutoMode::AnswerCQ` can accept up to the
-same limit from the slot that starts the exchange. Multiple peers share a
+responders from its reply slot. Both automatic answer modes can fill
+available QSO places while other contacts continue, provided the next TX slot
+has their parity and the reply can still be scheduled. Multiple peers share a
 single receive pass, with reply matching by callsign and receive offset.
 
 `Playback::streams` lists the message and frequency of every stream in a

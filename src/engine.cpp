@@ -136,8 +136,8 @@ struct Transceiver::Impl {
     std::atomic<bool> ignore_qso_replies{false};
     std::atomic<bool> decode_during_tx{false};
     std::list<Qso> qsos;
-    std::optional<Time> admission_slot;
     std::optional<Time> cq_response_slot;
+    std::deque<Decode> pending_auto_calls;
     std::optional<Playback> scheduled;
     std::vector<Qso*> transmitting;
     bool handed_off = false;
@@ -309,16 +309,14 @@ struct Transceiver::Impl {
             }
         }
         qsos.erase(item);
-        if (qsos.empty()) {
-            admission_slot.reset();
-            cq_response_slot.reset();
-        }
+        if (qsos.empty()) cq_response_slot.reset();
     }
 
     void finish(Outcome outcome, const std::string& reason)
     {
         const bool free_text = scheduled && qsos.empty() && scheduled->frame->message.kind == Kind::Text;
         clear_schedule(outcome != Outcome::Completed);
+        pending_auto_calls.clear();
         while (!qsos.empty()) finish_contact(qsos.begin(), outcome, reason);
         if (free_text) {
             Event event(Event::Type::FreeTextFinished);
@@ -335,6 +333,7 @@ struct Transceiver::Impl {
         rx_slot = decoded_slot = last_final = Time::min();
         recent.clear();
         seen.clear();
+        pending_auto_calls.clear();
         {
             std::lock_guard lock(jobs_mutex);
             jobs.clear();
@@ -616,9 +615,9 @@ struct Transceiver::Impl {
             break;
         case Type::SetAuto:
             if (cmd.automatic != AutoMode::Off && !armed) throw std::runtime_error("Enable TX first");
+            if (automatic != cmd.automatic) pending_auto_calls.clear();
             automatic = cmd.automatic;
             if (automatic == AutoMode::Off) {
-                admission_slot.reset();
                 cq_response_slot.reset();
                 if (!qsos.empty() && qsos.front().state == State::CallingCQ) {
                     // Finish a CQ already on the air as a single transmission.
@@ -684,6 +683,7 @@ struct Transceiver::Impl {
         if (row.slot < decoded_slot) return;
         if (row.slot != decoded_slot) {
             seen.clear();
+            pending_auto_calls.clear();
             decoded_slot = row.slot;
         }
         if (!seen.emplace(row.message.text, row.message.kind).second) return;
@@ -716,21 +716,15 @@ struct Transceiver::Impl {
             (row.snr_db < 0 || worked || (direct && logbook->worked_recently(message.source, now)))) return;
 
         if (item == qsos.end()) {
-            if (!reply_in_time || !supported_peer(message.source) ||
-                qsos.size() >= static_cast<std::size_t>(config.max_parallel_qsos)) return;
-            const bool more_cq_replies = parallel() && cq_response_slot == row.slot && direct &&
-                                         !ignore_qso_replies.load();
+            if (!reply_in_time || !supported_peer(message.source)) return;
             const bool auto_answer = (automatic == AutoMode::AnswerCQ || filtered_auto) &&
-                                     (direct || (message.kind == Kind::CQ && !worked)) &&
-                                     ((qsos.empty() && !scheduled) || (parallel() && admission_slot == row.slot));
-            if (more_cq_replies || auto_answer) {
-                std::optional<int> reply_tx_hz;
-                if (config.reply_on_rx_frequency) {
-                    reply_tx_hz = available_reply_offset(row.frequency_hz);
-                    if (!reply_tx_hz) return;
-                }
-                start_qso(message.source, row, std::nullopt, now, reply_tx_hz);
-                if (auto_answer) admission_slot = row.slot;
+                                     (direct || (message.kind == Kind::CQ && !worked));
+            if (auto_answer) {
+                if (parallel()) pending_auto_calls.push_back(std::move(row));
+                else if (qsos.empty() && !scheduled) start_automatic_reply(row, now);
+            } else if (parallel() && cq_response_slot == row.slot && direct && !ignore_qso_replies.load() &&
+                       qsos.size() < static_cast<std::size_t>(config.max_parallel_qsos)) {
+                start_automatic_reply(row, now);
             }
             return;
         }
@@ -755,6 +749,47 @@ struct Transceiver::Impl {
             return;
         }
         apply_reply(item, row, next);
+    }
+
+    void start_automatic_reply(const Decode& row, Time now)
+    {
+        std::optional<int> reply_tx_hz;
+        if (config.reply_on_rx_frequency) {
+            reply_tx_hz = available_reply_offset(row.frequency_hz);
+            if (!reply_tx_hz) return;
+        }
+        start_qso(row.message.source, row, std::nullopt, now, reply_tx_hz);
+    }
+
+    void answer_pending_calls(Time now)
+    {
+        if (pending_auto_calls.empty()) return;
+        const auto receive_slot = pending_auto_calls.front().slot;
+        const auto slot = receive_slot + slot_duration(mode);
+        const auto lead = mode == Mode::FT8 ? reply_lead() : milliseconds(config.ptt_lead_ms);
+        const auto latest = slot + nominal_start(mode) + (mode == Mode::FT8 ? ft8_reply_delay : late());
+        if (now + lead > latest || (scheduled && scheduled->slot >= slot) ||
+            receive_slot == last_tx_slots[parity(mode, receive_slot)]) {
+            pending_auto_calls.clear();
+            return;
+        }
+        if (qsos.empty() ? bool(scheduled) :
+            (qsos.front().peer.empty() || qsos.front().parity != parity(mode, slot))) return;
+
+        while (!pending_auto_calls.empty() && qsos.size() < static_cast<std::size_t>(config.max_parallel_qsos)) {
+            const auto row = std::move(pending_auto_calls.front());
+            pending_auto_calls.pop_front();
+            if (std::any_of(qsos.begin(), qsos.end(), [&](const Qso& qso) {
+                    return qso.peer == row.message.source;
+                })) continue;
+            if ((automatic == AutoMode::AnswerCQMin0Db || row.message.kind == Kind::CQ) &&
+                logbook->worked_recently(row.message.source, now)) continue;
+            try {
+                start_automatic_reply(row, now);
+            } catch (const std::exception& e) {
+                note(Event::Type::CommandRejected, e.what());
+            }
+        }
     }
 
     bool expects_reply(const Qso& qso, const Message& message) const
@@ -976,6 +1011,8 @@ struct Transceiver::Impl {
             const auto current = item++;
             advance_qso(current, now);
         }
+        // An acknowledgment decoded later in the same slot can free a TX stream.
+        answer_pending_calls(clock().first);
         if (handed_off) {
             if ((!audio_started && now > scheduled->latest_audio_start + 100ms) ||
                 now > scheduled->ptt_deadline + 60ms) radio_failure("Radio acknowledgement timed out");
