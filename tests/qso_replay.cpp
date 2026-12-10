@@ -187,7 +187,7 @@ struct Replay {
     }
 
     ft8multi::Decode rx(int number, std::string_view message, std::string_view second = {},
-                       int frequency_hz = 1500, bool weak_signal = false)
+                       int frequency_hz = 1500, int noise_amplitude = 0)
     {
         const auto wave = ft8multi::encode(mode, message, frequency_hz);
         std::vector<ft8multi::Sample> pcm(ft8multi::sample_index(ft8multi::Time(period)));
@@ -198,13 +198,13 @@ struct Replay {
             std::transform(wave.samples.begin(), wave.samples.end(), other.samples.begin(), signal_start,
                 [](ft8multi::Sample a, ft8multi::Sample b) { return static_cast<ft8multi::Sample>((a + b) / 2); });
         }
-        if (weak_signal) {
-            // Fixed integer noise keeps the weak FT4 acknowledgment repeatable across runs.
+        if (noise_amplitude) {
+            // Fixed integer noise keeps the measured SNR repeatable across runs.
             std::mt19937 random(3);
             for (auto& sample : pcm) {
                 int noise = 0;
                 for (int i = 0; i < 4; ++i) noise += static_cast<int>(random() & 1023U) - 512;
-                sample = static_cast<ft8multi::Sample>(sample / 24 + noise * 14250 / 1024);
+                sample = static_cast<ft8multi::Sample>(sample / 24 + noise * noise_amplitude / 1024);
             }
         }
         const auto origin = slot(number);
@@ -296,6 +296,25 @@ void answering(ft8multi::Mode mode, std::string_view acknowledgment = "RR73")
     run.await_event([](const auto& e) { return e.type == EventType::LogSaved; }, "QSO logged after 73");
 }
 
+void snr_filtered_auto_answer(ft8multi::Mode mode, bool direct)
+{
+    using ft8multi::Kind;
+    constexpr auto automatic = ft8multi::AutoMode::AnswerCQMin0Db;
+    Replay run(mode);
+    run.arm();
+    run.set_auto(automatic);
+    const auto call = direct ? "K1ABC W9XYZ EN50" : "CQ W9XYZ EN50";
+    check(run.rx(0, call, {}, 1500, 1900).snr_db == -1, "Expected a decode just below 0 dB");
+    check(run.set_auto(automatic).active_qsos.empty(), "Must skip a call below 0 dB");
+    check(run.rx(2, call, {}, 1500, 1680).snr_db == 0, "Expected a decode at exactly 0 dB");
+    check(run.tx(3, direct ? Kind::Report : Kind::Locator).destination == "W9XYZ",
+          "Must answer a call at exactly 0 dB");
+    const auto report = run.rx(4, direct ? "K1ABC W9XYZ R-10" : "K1ABC W9XYZ -10", {}, 1500, 2400);
+    check(report.snr_db < 0, "Expected a below-threshold report during the QSO");
+    check(run.tx(5, direct ? Kind::RR73 : Kind::RogerReport).destination == "W9XYZ",
+          "Must continue an established QSO below 0 dB");
+}
+
 void weak_ft4_rrr()
 {
     Replay run(ft8multi::Mode::FT4);
@@ -305,7 +324,7 @@ void weak_ft4_rrr()
     run.tx(1, ft8multi::Kind::Locator);
     run.rx(2, "K1ABC W9XYZ -10");
     run.tx(3, ft8multi::Kind::RogerReport);
-    const auto acknowledgment = run.rx(4, "K1ABC W9XYZ RRR", {}, 1500, true);
+    const auto acknowledgment = run.rx(4, "K1ABC W9XYZ RRR", {}, 1500, 14250);
     check(acknowledgment.ap == 4, "Weak RRR must be decoded by the RRR AP pass");
     check(run.tx(5, ft8multi::Kind::SignOff).text == "W9XYZ K1ABC 73", "Weak RRR must trigger the final 73");
     run.await_event([](const auto& e) { return e.type == EventType::LogSaved; }, "QSO logged after weak RRR");
@@ -745,8 +764,20 @@ void logged_auto_reply(ft8multi::Mode mode)
               "The CQ history filter must allow a direct call");
     }
     {
+        constexpr auto automatic = ft8multi::AutoMode::AnswerCQMin0Db;
+        Replay filtered(mode, "K1ABC", path, ft8multi::Time(13h));
+        filtered.arm();
+        filtered.set_auto(automatic);
+        for (const auto& [slot, call] : {std::pair{0, "K1ABC W9XYZ EN50"}, std::pair{2, "CQ W9XYZ EN50"}}) {
+            check(filtered.rx(slot, call).snr_db >= 0, "Expected a strong call from the logged station");
+            check(filtered.set_auto(automatic).active_qsos.empty(),
+                  "Must skip a recently logged station even at 0 dB or better");
+        }
+    }
+    {
         Replay aged(mode, "K1ABC", path, ft8multi::Time(12h + days(4)));
-        enable(aged);
+        aged.arm();
+        aged.set_auto(ft8multi::AutoMode::AnswerCQMin0Db);
         aged.rx(0, "CQ W9XYZ EN50");
         check(aged.tx(1, ft8multi::Kind::Locator).destination == "W9XYZ", "Station should be eligible again after 72 hours");
     }
@@ -1379,8 +1410,12 @@ try {
         timeout_with_replies(mode);
         std::cout << "FT" << static_cast<int>(mode) << " ignored replies, timed out and accepted replies after turning the test off\n";
     }
-    for (auto mode : {ft8multi::Mode::FT4, ft8multi::Mode::FT8}) logged_auto_reply(mode);
-    std::cout << "ADIF and auto-answer filtering across restart and expiry passed in both modes\n";
+    for (auto mode : {ft8multi::Mode::FT4, ft8multi::Mode::FT8}) {
+        logged_auto_reply(mode);
+        snr_filtered_auto_answer(mode, false);
+        snr_filtered_auto_answer(mode, true);
+    }
+    std::cout << "ADIF history and 0 dB auto-answer filters passed in both modes\n";
     decode_transmit_slot();
     std::cout << "Full-duplex decoding published the transmit slot without triggering an automatic reply\n";
     ft8_ack_replaces_retry();

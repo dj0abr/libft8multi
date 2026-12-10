@@ -710,13 +710,17 @@ struct Transceiver::Impl {
         auto item = std::find_if(qsos.begin(), qsos.end(), [&](const Qso& qso) {
             return qso.peer.empty() || qso.peer == message.source;
         });
+        const bool direct = is_direct_call(message);
+        const bool filtered_auto = automatic == AutoMode::AnswerCQMin0Db;
+        if (filtered_auto && (item == qsos.end() || item->state == State::CallingCQ) &&
+            (row.snr_db < 0 || worked || (direct && logbook->worked_recently(message.source, now)))) return;
+
         if (item == qsos.end()) {
             if (!reply_in_time || !supported_peer(message.source) ||
                 qsos.size() >= static_cast<std::size_t>(config.max_parallel_qsos)) return;
-            const bool direct = is_direct_call(message);
             const bool more_cq_replies = parallel() && cq_response_slot == row.slot && direct &&
                                          !ignore_qso_replies.load();
-            const bool auto_answer = automatic == AutoMode::AnswerCQ &&
+            const bool auto_answer = (automatic == AutoMode::AnswerCQ || filtered_auto) &&
                                      (direct || (message.kind == Kind::CQ && !worked)) &&
                                      ((qsos.empty() && !scheduled) || (parallel() && admission_slot == row.slot));
             if (more_cq_replies || auto_answer) {

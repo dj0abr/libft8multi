@@ -26,7 +26,7 @@ inline constexpr int parallel_qso_spacing(Mode mode) { return mode == Mode::FT4 
 // In assignment order, starting at base_hz and wrapping to 300 Hz for parallel TX.
 std::vector<int> parallel_tx_offsets(Mode mode, int base_hz, int count, int max_hz = 4900);
 enum class Kind { Text, CQ, Locator, Report, RogerReport, RRR, RR73, SignOff, Calls };
-enum class AutoMode { Off, CallCQ, AnswerCQ };
+enum class AutoMode { Off, CallCQ, AnswerCQ, AnswerCQMin0Db };
 enum class State { Receiving, CallingCQ, WaitingForReport, WaitingForRogerReport,
                    WaitingForAcknowledgment, Closing, SendingFreeText };
 enum class Outcome { Completed, Aborted, Timeout, RadioError, ClockChanged };

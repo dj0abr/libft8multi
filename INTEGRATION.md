@@ -61,7 +61,7 @@ clock to be synchronized to UTC.
 | --- | --- |
 | `command(Command{Type::ArmTx})` | Arm TX. `DisarmTx` disables TX and aborts all active QSOs. `Type` is `ft8multi::Command::Type`. |
 | `CallCQ`, `StartQso`, `Abort` | Call CQ, call a specific station, or abort all active QSOs. With automatic mode off, `CallCQ` sends once and returns to receive. Use `StartQso` to select a reply. Set `peer` or provide a `Decode` in `selected`. For older decodes, `StartQso` starts a fresh call in a slot opposite to the selected station's slot. |
-| `SetAuto` | Set `automatic` to `Off`, `CallCQ`, or `AnswerCQ`. `AnswerCQ` responds to CQs and direct calls to your callsign. |
+| `SetAuto` | Set `automatic` to `Off`, `CallCQ`, `AnswerCQ`, or `AnswerCQMin0Db`. Both answer modes respond to CQs and direct calls to your callsign. |
 | `SetMode`, `SetTxFrequency` | Set `mode` or `tx_hz` to change the operating mode or TX audio frequency. Changing modes ends active QSOs. Change the audio frequency between QSOs. |
 | `SetDialFrequency` | Set `dial_frequency_hz` to the actual RF dial frequency in Hz for the next QSO. Use `0` if the frequency is unknown. Optionally update `rx_dial_frequency_hz` in the same command. |
 | `set_ignore_qso_replies(bool)` | Enable or disable timeout testing. RX events remain visible. |
@@ -189,7 +189,11 @@ completed QSO in the same log within the past **72 hours**. This filter
 applies across bands and modes. libft8multi reads existing ADIF entries on
 startup. Automatic operation still answers direct calls to your callsign
 within the 72-hour window. The configured QSO limit applies to eligible
-calls. Live CQ decodes with a resolved call carry the same decision in `worked_recently` when file logging is enabled. Use `StartQso` to call a specific station manually.
+calls. Live CQ decodes with a resolved call carry the same decision in
+`worked_recently` when file logging is enabled. `AutoMode::AnswerCQMin0Db`
+requires a received SNR of at least 0 dB and checks the same 72-hour history
+for both CQs and direct calls when selecting a new contact. Decoding,
+existing contacts, and manual `StartQso` selections continue as usual.
 
 When `qrz_api_key` contains a QRZ Logbook API key and the dial frequency
 falls within an ADIF band, libft8multi uploads the entry over HTTPS after saving
